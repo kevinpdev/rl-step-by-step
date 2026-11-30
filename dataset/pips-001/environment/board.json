@@ -1,0 +1,27 @@
+{
+  "size": 6,
+  "tiles": [
+    [1, 1],
+    [4, 1],
+    [6, 1],
+    [4, 4],
+    [0, 4],
+    [2, 6],
+    [2, 4],
+    [6, 3],
+    [2, 2],
+    [2, 5],
+    [2, 1],
+    [2, 0]
+  ],
+  "regions": [
+    { "cells": [1, 6, 7], "rule": "all different", "target": null },
+    { "cells": [4, 10], "rule": "all different", "target": null },
+    { "cells": [8, 13, 14], "rule": "sum =", "target": 8 },
+    { "cells": [9, 15, 21, 27, 33], "rule": "sum =", "target": 15 },
+    { "cells": [11, 16, 17], "rule": "all equal", "target": null },
+    { "cells": [12, 18, 19, 20], "rule": "all different", "target": null },
+    { "cells": [22, 23], "rule": "sum =", "target": 7 },
+    { "cells": [25, 26], "rule": "sum =", "target": 5 }
+  ]
+}

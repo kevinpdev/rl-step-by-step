@@ -1,0 +1,22 @@
+services:
+  main:
+    build:
+      context: .
+      dockerfile: Dockerfile.main
+    depends_on:
+      pips:
+        condition: service_healthy
+
+  pips:
+    build:
+      context: .
+      dockerfile: Dockerfile.game
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8775/state', timeout=2).close()"
+      interval: 2s
+      timeout: 3s
+      retries: 15

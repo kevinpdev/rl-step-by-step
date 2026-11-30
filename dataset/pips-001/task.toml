@@ -8,3 +8,8 @@ timeout_sec = 30.0
 
 [environment]
 build_timeout_sec = 600.0
+
+[[artifacts]]
+service = "pips"
+source = "/board-trace"
+destination = "board-trace"

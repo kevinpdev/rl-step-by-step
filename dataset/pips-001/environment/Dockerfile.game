@@ -1,0 +1,5 @@
+FROM python:3.13-slim
+RUN pip install --no-cache-dir ortools==9.15.6755 pillow==12.2.0
+WORKDIR /srv/pips
+COPY game_server.py puzzle.py board_trace.py board.json ./
+CMD ["python", "game_server.py"]
