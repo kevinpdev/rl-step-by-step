@@ -23,15 +23,15 @@ class Game:
         self.finished = False
 
     def snapshot(self) -> dict:
-        tile_count = len(self.puzzle.tiles)
+        solved = self.viable_placements == len(self.puzzle.tiles)
         state = {
             "size": self.puzzle.size,
             "tiles": self.puzzle.tiles,
             "regions": [asdict(region) for region in self.puzzle.regions],
             "placements": [asdict(move) for move in self.placements],
             "finished": self.finished,
-            "solved": self.viable_placements == tile_count,
-            "reward": self.viable_placements / tile_count,
+            "solved": solved,
+            "reward": float(solved),
         }
         if self.finished:
             state["message"] = GAME_OVER_MESSAGE

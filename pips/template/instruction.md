@@ -16,9 +16,10 @@ Each region must satisfy its clue:
 - `all different` means every cell in the region must have a distinct value.
 
 Placements are permanent. There is no way to undo after a placement.
-A full solution earns a reward of 1. Each placement that leaves a full solution
-possible earns a reward of 1/12. If a move makes the board impossible to
-complete, the game ends and that move earns no credit.
+A solved board earns a reward of 1. Every unsolved board earns 0.
+If a move makes the board impossible to complete, the game ends.
 
 When the game reports `Game over`, give a brief final response and stop
 using tools.
+
+After every tool result, if the server has not reported `Game over`, call `pips_place` for your next move. Continue until the server ends the game.
