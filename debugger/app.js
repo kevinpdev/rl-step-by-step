@@ -718,23 +718,23 @@ function diagnostics(steps, evaluations) {
       el("h3", "", "After the weight update"),
       el("p", "muted", "Positive values mean the sampled tokens became more likely. These measurements use the games that trained the model."),
       el("div", "charts",
-        chart("Log probability by outcome", "Mean change in nats per trained token", [
+        chart("Log probability by outcome", "Average change per token in wins and losses", [
           metric("Wins", "logprob_delta/win", 0), metric("Losses", "logprob_delta/loss", 2),
         ]),
-        chart("Log probability by action", "Mean change in nats per trained token", [
+        chart("Log probability by action", "Average change per token in reasoning and tool calls", [
           metric("Reasoning", "logprob_delta/reasoning", 1), metric("Tool calls", "logprob_delta/tool", 3),
         ]),
-        chart("Update direction", "Positive means the update followed the advantages on balance", [
+        chart("Update direction", "Positive values mean the update favored winning games", [
           metric("Advantage-weighted change", "advantage_weighted_logprob_delta", 0),
         ]),
-        chart("Winning games reinforced", "Share with higher mean log probability after Adam", [
+        chart("Winning games reinforced", "Share of wins whose tokens became more likely on average", [
           metric("Wins reinforced", "wins_reinforced", 0),
         ], {rate: true}),
-        chart("Board diversity", "Effective count accounts for unequal token weights", [
+        chart("Board diversity", "How evenly boards shared the training weight", [
           series(measured, "sampling/boards_retained", "Retained", colors[1]),
           metric("Effective", "effective_boards", 0),
         ]),
-        chart("Largest board share", "Share of absolute token weight from a single board", [
+        chart("Largest board share", "Most training weight assigned to one board", [
           metric("Largest share", "largest_board_share", 2),
         ], {rate: true}),
       ),
@@ -769,7 +769,7 @@ function diagnostics(steps, evaluations) {
     );
     body.append(
       el("div", "row spread", el("h3", "", "Explore training metrics"), picker),
-      chart(key, "By training batch", [series(steps, key, "Value", colors[0])]),
+      chart(key, "Value for each training batch", [series(steps, key, "Value", colors[0])]),
     );
   }
   for (const s of evaluations)
@@ -865,15 +865,13 @@ function metricsPage() {
     "charts",
     chart(
       "Training reward",
-      "Mean binary reward before filtering · scored games",
+      "Share of training games solved before filtering",
       smoothed(steps, "rollout/mean_reward"),
       rates,
     ),
     chart(
       "Evaluation performance",
-      state.config.published
-        ? "Verified scores · 14 verifier timeouts recovered from saved moves at update 225"
-        : "Single attempt, at least one win, and wins on every attempt · missing scores count as losses",
+      "Solve rates for one, any, or every attempt",
       [
         series(evaluations, prefix + "pass@1", "Pass@1", colors[0]),
         series(evaluations, prefix + "pass@" + attempts, "Pass@" + attempts, colors[1]),
@@ -884,8 +882,8 @@ function metricsPage() {
     chart(
       "Solve rate by board size",
       split && cohort === "all"
-        ? "Shading marks test-only sizes" + (mixedEvaluationSizes ? " · dashed lines use fewer boards" : "")
-        : "Share of all attempts solved at each board size",
+        ? "Shading marks sizes the model never trained on"
+        : "Share of games solved at each size",
       bySize,
       {
         rate: true,
@@ -894,33 +892,33 @@ function metricsPage() {
         shade: split && cohort === "all" ? Math.max(...split) + 1 : null,
       },
     ),
-    chart("Response length", "Mean generated tokens per scored game", [
+    chart("Response length", "Average tokens generated per game", [
       series(steps, "rollout/avg_generated_tokens_per_attempt", "All", colors[1]),
       series(steps, "rollout/mean_tokens_win", "Wins", colors[0]),
       series(steps, "rollout/mean_tokens_loss", "Losses", colors[2]),
     ]),
     chart(
       "Reasoning efficiency",
-      "Share solved within each reasoning-token budget · all attempts",
+      "Share of games solved within each reasoning budget",
       byBudget,
       { rate: true, axis: "Tokens", fixedTicks: [0, 16000, 32000, 48000, 64000] },
     ),
-    chart("Forced placements", "Share of games with a forced tool header",
+    chart("Forced placements", "Share of games where the agent had to start a move",
       smoothed(steps, "rollout/forced_game_rate"), rates),
-    chart("Dead ends", "Share of scored games that reached an unsolvable state",
+    chart("Dead ends", "How often a move made the puzzle unsolvable",
       smoothed(steps, "rollout/dead_end_rate"), rates),
     chart(
       "Entropy",
-      "Mean sampled surprisal · nats per generated token",
+      "How uncertain the model was about the next token",
       smoothed(steps, "rollout/sampled_entropy_nats"),
     ),
-    chart("Learning signal", "Share of boards by outcome · before filtering", signal, {
+    chart("Learning signal", "Share of boards with all wins, all losses, or mixed results", signal, {
       rate: true,
       stacked: true,
     }),
     chart(
       "Policy update magnitude",
-      "Approximate KL on assistant tokens · applied updates only",
+      "How much each update changed the model’s predictions",
       [line("Approx. KL", colors[1], kl)],
       { axis: "Update" },
     ),
@@ -931,7 +929,7 @@ function metricsPage() {
       "p",
       "muted",
       "Smoothed lines use an exponential average (α = 0.2). U = update." +
-        (mixedEvaluationSizes ? " Hollow markers indicate smaller evaluations." : "") +
+        (mixedEvaluationSizes ? " Dashed lines and hollow markers show smaller evaluations." : "") +
         " Select a point to open its trace.",
     ),
     branch("diagnostics", "Diagnostics", "Update direction, board diversity, failure modes and throughput", () =>
