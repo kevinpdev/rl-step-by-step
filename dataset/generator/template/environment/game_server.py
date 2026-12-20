@@ -8,21 +8,23 @@ from pathlib import Path
 from board_trace import BoardTrace
 from puzzle import CompletionUndecided, Placement, Puzzle, complete
 
-
 GAME_OVER_MESSAGE = (
     "Game over. End your turn now with a brief final response. Make no more tool calls."
 )
 
 
 class Game:
-    def __init__(self, puzzle: Puzzle, witness: tuple[Placement, ...]):
+    """Remember one way to finish the board so matching moves need no new search."""
+
+    def __init__(self, puzzle: Puzzle, initial_solution: tuple[Placement, ...]):
         self.puzzle = puzzle
-        self.remaining_solution = witness
+        self.remaining_solution = initial_solution
         self.placements: list[Placement] = []
         self.viable_placements = 0
         self.finished = False
 
     def snapshot(self) -> dict:
+        # A dead end can fill the last cells. Count only moves that preserve a solution.
         solved = self.viable_placements == len(self.puzzle.tiles)
         state = {
             "size": self.puzzle.size,
@@ -56,32 +58,30 @@ class Game:
             raise ValueError("That tile was already placed.")
 
         occupied = {
-            cell
-            for previous in self.placements
-            for cell in (previous.first, previous.second)
+            cell for previous in self.placements for cell in (previous.first, previous.second)
         }
         if move.first in occupied or move.second in occupied:
             raise ValueError("Both cells must be empty.")
 
-    def place(self, move: Placement) -> None:
-        self.validate_move(move)
-
-        # A move from the current solution already has a known completion.
+    def _continuation(self, move: Placement) -> tuple[Placement, ...] | None:
+        """Return the remaining moves, an empty tuple for a win, or None for a dead end."""
+        # A double has identical ends and works in either orientation.
         left, right = self.puzzle.tiles[move.tile]
         reverse_move = Placement(move.tile, move.second, move.first)
         follows_solution = move in self.remaining_solution or (
             left == right and reverse_move in self.remaining_solution
         )
         if follows_solution:
-            continuation = tuple(
+            return tuple(
                 planned for planned in self.remaining_solution if planned.tile != move.tile
             )
-        else:
-            continuation = complete(
-                self.puzzle, (*self.placements, move), hint=self.remaining_solution
-            )
+        return complete(self.puzzle, (*self.placements, move), hint=self.remaining_solution)
 
-        # Even the move that makes the board unsolvable appears in the final board.
+    def place(self, move: Placement) -> None:
+        # Check the move before mutating state. Invalid requests and solver timeouts
+        # leave the board unchanged, whereas a legal dead end ends the game.
+        self.validate_move(move)
+        continuation = self._continuation(move)
         self.placements.append(move)
         if continuation is None:
             self.finished = True
@@ -93,6 +93,8 @@ class Game:
 
 
 class GameHandler(BaseHTTPRequestHandler):
+    """One HTTP server per Harbor trial. All requests share that trial's game."""
+
     game: Game
     trace: BoardTrace
 

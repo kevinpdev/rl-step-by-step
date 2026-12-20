@@ -8,7 +8,6 @@ from contextlib import suppress
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-
 GAME_URL = "http://pips:8775"
 GRID_SIZE = 8
 TILE_COUNT = GRID_SIZE**2 // 2
@@ -20,6 +19,7 @@ def cell_name(index: int, size: int = GRID_SIZE) -> str:
 
 
 def parse_cell(value: str, size: int = GRID_SIZE) -> int:
+    """Translate a public label such as B3 to the server’s row-major cell index."""
     value = value.upper()
     if re.fullmatch(r"[A-Z][1-9][0-9]?", value):
         row = ord(value[0]) - ord("A")
@@ -40,9 +40,8 @@ def parse_tile(value: str, tile_count: int = TILE_COUNT) -> int:
     raise argparse.ArgumentTypeError(f"Use a tile from T1 through T{tile_count}.")
 
 
-def get_state(
-    placement: dict[str, int] | None = None, *, trace_action: str | None = None
-) -> dict:
+def get_state(placement: dict[str, int] | None = None, *, trace_action: str | None = None) -> dict:
+    """Both showing the board and placing a tile return the full public state."""
     if placement is None:
         headers = {"X-Pips-Trace": trace_action} if trace_action else {}
         request = Request(f"{GAME_URL}/state", headers=headers)
@@ -75,27 +74,32 @@ def print_tile_rows(tiles: list[str], per_row: int) -> None:
         print("  " + "   ".join(tiles[start : start + per_row]))
 
 
+def placed_values(state: dict) -> dict[int, int]:
+    """Map occupied cells to pips. A zero is a filled cell, too."""
+    values = {}
+    for move in state["placements"]:
+        left, right = state["tiles"][move["tile"]]
+        values[move["first"]] = left
+        values[move["second"]] = right
+
+    return values
+
+
 def print_board(state: dict) -> None:
     size = state["size"]
     regions = state["regions"]
     tiles = state["tiles"]
 
     region_at = {
-        cell: number
-        for number, region in enumerate(regions, start=1)
-        for cell in region["cells"]
+        cell: number for number, region in enumerate(regions, start=1) for cell in region["cells"]
     }
-    pips_at = {}
-    placed_tiles = set()
+    pips_at = placed_values(state)
+    placed_tiles = {move["tile"] for move in state["placements"]}
     placed_labels = []
     for move in state["placements"]:
         tile = move["tile"]
-        first = move["first"]
-        second = move["second"]
+        first, second = move["first"], move["second"]
         left, right = tiles[tile]
-        pips_at[first] = left
-        pips_at[second] = right
-        placed_tiles.add(tile)
         placed_labels.append(
             f"T{tile + 1} {cell_name(first, size)}={left} {cell_name(second, size)}={right}"
         )
@@ -144,6 +148,38 @@ def print_board(state: dict) -> None:
         print(state["message"])
 
 
+def print_placement(state: dict) -> None:
+    """Summarize the last accepted move using the same public state as pips show."""
+    values = placed_values(state)
+    last = state["placements"][-1]
+    first, second = last["first"], last["second"]
+    first_label = cell_name(first, state["size"])
+    second_label = cell_name(second, state["size"])
+    print(
+        f"Placed T{last['tile'] + 1} at {first_label}={values[first]}, "
+        f"{second_label}={values[second]}."
+    )
+    print("Updated regions:")
+    for number, region in enumerate(state["regions"], start=1):
+        cells = region["cells"]
+        if first not in cells and second not in cells:
+            continue
+        filled = [values[cell] for cell in cells if cell in values]
+        empty = len(cells) - len(filled)
+        if region["rule"] == "sum =":
+            progress = f"sum {sum(filled)}/{region['target']}"
+        else:
+            progress = f"{region['rule']} {filled}"
+        print(f"R{number}: {progress}, {empty} empty {'cell' if empty == 1 else 'cells'}")
+
+    print(f"Remaining tiles: {len(state['tiles']) - len(state['placements'])}")
+    if state["finished"]:
+        print("Solved!" if state["solved"] else "Dead end. This board has no valid completion.")
+        print(state["message"])
+    else:
+        print("Status: playing")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Show the board or place one domino.")
     commands = parser.add_subparsers(dest="action")
@@ -155,6 +191,8 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        # A placement needs the board dimensions. Its preparatory GET should
+        # leave the action trace alone so only the move creates a frame.
         state = get_state(trace_action="show" if args.action != "place" else None)
         if args.action == "place":
             size = state["size"]
@@ -164,7 +202,9 @@ def main() -> None:
                 "second": parse_cell(args.second, size),
             }
             state = get_state(move)
-        print_board(state)
+            print_placement(state)
+        else:
+            print_board(state)
     except argparse.ArgumentTypeError as error:
         with suppress(OSError):
             get_state(trace_action="invalid-placement")

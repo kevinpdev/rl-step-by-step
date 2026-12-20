@@ -1,7 +1,10 @@
 .DS_Store
 .env
-jobs
-__pycache__
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+*.egg-info/
 /dataset/train/
 /dataset/test/
-*.egg-info/
+/jobs/
+/archive/

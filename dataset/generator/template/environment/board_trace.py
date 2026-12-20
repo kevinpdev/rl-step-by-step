@@ -10,7 +10,6 @@ from textwrap import shorten
 
 from PIL import Image, ImageDraw, ImageFont
 
-
 PAPER = "#f5f2e9"
 INK = "#223531"
 MUTED = "#526760"
@@ -19,9 +18,16 @@ ACCENT = "#14644f"
 ERROR = "#a12f3b"
 TILE = "#fffdfa"
 REGION_COLORS = (
-    "#f3d3a9", "#c9e1cf", "#cddcf2", "#dfd3ee",
-    "#bfe1dc", "#efcfd8", "#eadfa8", "#d9d8c9",
+    "#f3d3a9",
+    "#c9e1cf",
+    "#cddcf2",
+    "#dfd3ee",
+    "#bfe1dc",
+    "#efcfd8",
+    "#eadfa8",
+    "#d9d8c9",
 )
+# Index by pip count. Each pair is a horizontal and vertical offset from center.
 PIP_POSITIONS = (
     (),
     ((0, 0),),
@@ -38,6 +44,7 @@ BOARD_LEFT = 64
 BOARD_TOP = 180
 TRAY_COLUMNS = 6
 TRAY_ROW_HEIGHT = 63
+CLUE_ROW_HEIGHT = 44
 
 logger = logging.getLogger(__name__)
 
@@ -97,10 +104,20 @@ def draw_board(draw, state: dict, highlight_last: bool) -> None:
     size = state["size"]
     for index in range(size):
         offset = index * CELL_SIZE + CELL_SIZE // 2
-        draw.text((BOARD_LEFT + offset, BOARD_TOP - 16), str(index + 1),
-                  font=font(17), fill=MUTED, anchor="mm")
-        draw.text((BOARD_LEFT - 18, BOARD_TOP + offset), chr(ord("A") + index),
-                  font=font(17), fill=MUTED, anchor="mm")
+        draw.text(
+            (BOARD_LEFT + offset, BOARD_TOP - 16),
+            str(index + 1),
+            font=font(17),
+            fill=MUTED,
+            anchor="mm",
+        )
+        draw.text(
+            (BOARD_LEFT - 18, BOARD_TOP + offset),
+            chr(ord("A") + index),
+            font=font(17),
+            fill=MUTED,
+            anchor="mm",
+        )
 
     for index, region in enumerate(state["regions"]):
         color = REGION_COLORS[index % len(REGION_COLORS)]
@@ -121,38 +138,50 @@ def draw_board(draw, state: dict, highlight_last: bool) -> None:
 def draw_clues(draw, state: dict, left: int) -> None:
     draw.text((left, BOARD_TOP - 32), "Region clues", font=font(23), fill=INK)
     for index, region in enumerate(state["regions"]):
-        y = BOARD_TOP + index * 44
+        y = BOARD_TOP + index * CLUE_ROW_HEIGHT
         color = REGION_COLORS[index % len(REGION_COLORS)]
         draw.rounded_rectangle((left, y, left + 37, y + 30), radius=6, fill=color)
         draw.text((left + 18, y + 15), f"R{index + 1}", font=font(13), fill=INK, anchor="mm")
-        clue = f"Sum to {region['target']}" if region["rule"] == "sum =" else region["rule"].capitalize()
+        clue = (
+            f"Sum to {region['target']}"
+            if region["rule"] == "sum ="
+            else region["rule"].capitalize()
+        )
         draw.text((left + 50, y), clue, font=font(17), fill=INK)
         cells = ", ".join(cell_name(cell, state["size"]) for cell in region["cells"])
-        draw.text((left + 50, y + 21), shorten(cells, width=45, placeholder=" ..."),
-                  font=font(13), fill=MUTED)
+        draw.text(
+            (left + 50, y + 21),
+            shorten(cells, width=45, placeholder=" ..."),
+            font=font(13),
+            fill=MUTED,
+        )
 
 
 def draw_tray(draw, state: dict, width: int, top: int) -> None:
-    placements = {move["tile"] for move in state["placements"]}
-    available = len(state["tiles"]) - len(placements)
+    used_tiles = {move["tile"] for move in state["placements"]}
+    available = len(state["tiles"]) - len(used_tiles)
     draw.line((MARGIN, top - 16, width - MARGIN, top - 16), fill=LINE)
     draw.text((MARGIN, top), "Domino tray", font=font(23), fill=INK)
-    draw.text((width - MARGIN, top + 4), f"{available} available",
-              font=font(15), fill=MUTED, anchor="ra")
+    draw.text(
+        (width - MARGIN, top + 4), f"{available} available", font=font(15), fill=MUTED, anchor="ra"
+    )
     tile_width = (width - 2 * MARGIN) // TRAY_COLUMNS
 
     for index, (left, right) in enumerate(state["tiles"]):
         row, column = divmod(index, TRAY_COLUMNS)
         x = MARGIN + column * tile_width
         y = top + 36 + row * TRAY_ROW_HEIGHT
-        used = index in placements
+        used = index in used_tiles
         background = "#ebece4" if used else TILE
         pip_color = MUTED if used else INK
         draw.text((x, y + 9), f"T{index + 1}", font=font(14), fill=INK)
         if used:
             draw.text((x, y + 26), "Used", font=font(11), fill=MUTED)
         draw.rounded_rectangle(
-            (x + 33, y, x + 105, y + 38), radius=7, fill=background, outline=LINE,
+            (x + 33, y, x + 105, y + 38),
+            radius=7,
+            fill=background,
+            outline=LINE,
         )
         draw.line((x + 69, y + 2, x + 69, y + 36), fill=LINE)
         draw_pips(draw, left, x + 51, y + 19, spacing=8, radius=2.5, color=pip_color)
@@ -173,16 +202,34 @@ def draw_outcome(image: Image.Image, board_size: int, outcome: str) -> None:
         fill=f"{color}e6",
     )
     draw.text(
-        (center_x, center_y), label, font=label_font, fill=TILE, anchor="mm",
-        stroke_width=1, stroke_fill=TILE,
+        (center_x, center_y),
+        label,
+        font=label_font,
+        fill=TILE,
+        anchor="mm",
+        stroke_width=1,
+        stroke_fill=TILE,
     )
+
+
+def event_label(state: dict, event: str) -> str:
+    """Use the same tile and cell names as the agent's command line."""
+    if event == "place":
+        move = state["placements"][-1]
+        first = cell_name(move["first"], state["size"])
+        second = cell_name(move["second"], state["size"])
+        return f"Placed T{move['tile'] + 1}  {first} to {second}"
+    return {"start": "Opening board", "show": "Viewed board", "rejected": "Placement rejected"}[
+        event
+    ]
 
 
 def render_board(state: dict, event: str, detail: str) -> Image.Image:
     board_size = state["size"] * CELL_SIZE
     clues_left = BOARD_LEFT + board_size + 52
     width = max(920, clues_left + 350)
-    tray_top = BOARD_TOP + max(board_size, len(state["regions"]) * 44) + 35
+    # Start the tray below both the board and the list of clues.
+    tray_top = BOARD_TOP + max(board_size, len(state["regions"]) * CLUE_ROW_HEIGHT) + 35
     tray_rows = (len(state["tiles"]) + TRAY_COLUMNS - 1) // TRAY_COLUMNS
     height = tray_top + 36 + tray_rows * TRAY_ROW_HEIGHT + 12
 
@@ -190,21 +237,12 @@ def render_board(state: dict, event: str, detail: str) -> Image.Image:
     draw = ImageDraw.Draw(image)
     draw.text((MARGIN, 28), "Pips", font=font(42), fill=INK)
 
-    label = {
-        "start": "Opening board",
-        "show": "Viewed board",
-        "place": "Placed domino",
-        "rejected": "Placement rejected",
-    }[event]
-    if event == "place":
-        move = state["placements"][-1]
-        first = cell_name(move["first"], state["size"])
-        second = cell_name(move["second"], state["size"])
-        label = f"Placed T{move['tile'] + 1}  {first} to {second}"
+    label = event_label(state, event)
     draw.text((MARGIN, 84), label, font=font(21), fill=INK)
     if detail:
-        draw.text((MARGIN, 112), shorten(detail, width=88, placeholder=" ..."),
-                  font=font(15), fill=MUTED)
+        draw.text(
+            (MARGIN, 112), shorten(detail, width=88, placeholder=" ..."), font=font(15), fill=MUTED
+        )
 
     if state["solved"]:
         status = "Solved"
@@ -214,7 +252,8 @@ def render_board(state: dict, event: str, detail: str) -> Image.Image:
         status = "In play"
     status_color = ERROR if status == "Dead end" else ACCENT
     draw.text((width - MARGIN, 41), status, font=font(21), fill=status_color, anchor="ra")
-    summary = f"{len(state['placements'])} / {len(state['tiles'])} placed   |   Reward {state['reward']:.3f}"
+    summary = f"{len(state['placements'])} / {len(state['tiles'])} placed"
+    summary += f"   |   Reward {state['reward']:.3f}"
     draw.text((width - MARGIN, 76), summary, font=font(15), fill=MUTED, anchor="ra")
     draw.line((MARGIN, 142, width - MARGIN, 142), fill=LINE)
 
@@ -229,6 +268,8 @@ def render_board(state: dict, event: str, detail: str) -> Image.Image:
 
 
 class BoardTrace:
+    """Write one numbered image per action, including invalid moves."""
+
     def __init__(self, directory: Path):
         start_time = datetime.now(UTC).strftime("%Y%m%dT%H%M%S-%fZ")
         self.directory = directory / start_time

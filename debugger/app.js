@@ -14,6 +14,7 @@ function ingest(e) {
   if (e.version !== 1) throw Error("Unsupported trace version " + e.version);
   if (e.event === "run_started" || e.event === "run_resumed") {
     state.summary = null;
+    state.error = null;
     state.config = e.config;
     state.phase = "Running";
     return;
@@ -23,9 +24,46 @@ function ingest(e) {
     state.phase = "Finished";
     return;
   }
+  if (e.event === "run_paused") {
+    state.summary = e.summary;
+    state.error = null;
+    state.phase = "Paused";
+    for (const id of state.steps.keys()) {
+      if (typeof id === "number" && id > e.summary.batches) state.steps.delete(id);
+    }
+    return;
+  }
   if (e.event === "run_failed") {
     state.error = e.reason;
     state.phase = "Failed";
+    return;
+  }
+  if (e.event === "published_step") {
+    const evaluation = typeof e.step === "string";
+    const applied = e.metrics["train/update_applied"];
+    const attempts = Object.values(e.scores)[0].length;
+    ingest({ ...e, event: "step_started", attempts,
+      phase: evaluation ? "evaluation" : "training",
+      policy_version: e.policy_version - (applied ?? 0) });
+    const step = state.steps.get(e.step);
+    if (!evaluation) {
+      step.applied = Boolean(applied);
+      if (applied) step.update = {
+        optimizer: "Adam", loss: state.config.loss,
+        learning_rate: e.metrics["train/learning_rate"], examples: e.metrics["train/packed_games"],
+      };
+      else step.skipped = "All boards had tied rewards.";
+    }
+    for (const [name, scores] of Object.entries(e.scores)) {
+      const board = step.boards.get(name);
+      board.baseline = scores.reduce((a, b) => a + b, 0) / attempts;
+      if (!evaluation) {
+        board.advantages = scores.map((r) => r - board.baseline);
+        board.decision = board.baseline === 1 ? "all_success" : board.baseline === 0 ? "all_failure" : "retained";
+      }
+      scores.forEach((reward, i) => board.attempts.set(i + 1, { reward, turns: [] }));
+    }
+    ingest({ ...e, event: "step_finished" });
     return;
   }
   if (e.event === "step_started") {
@@ -78,6 +116,7 @@ function ingest(e) {
   }
   const attempt = board?.attempts.get(e.attempt);
   if (!attempt) return;
+  if (e.event === "attempt_update") attempt.update = e;
   if (e.event === "prompt") {
     attempt.prompt = e.messages;
     attempt.renderer = e.renderer;
@@ -222,7 +261,8 @@ function turnView(board, attempt, index, key) {
   return branch(
     key,
     "Turn " + t.turn,
-    [names.join(", ") || "reply", number(t.generated_tokens) + " tokens"].join(" · "),
+    [names.join(", ") || "reply", number(t.generated_tokens) + " tokens"]
+      .filter(Boolean).join(" · "),
     () => {
       const view = el(
         "div",
@@ -287,7 +327,14 @@ function attemptBranch(board, n, key) {
     .join(" · ");
   return branch(key, "Attempt " + n, meta, () => {
     const body = el("div");
+    if (state.config.published && !attempt.turns.length) body.append(el("p", "subtle", "Scores only. For a turn replay, open step 1, board pips-14-099, attempt 1."));
     if (attempt.reason) body.append(el("p", "subtle", attempt.reason));
+    if (attempt.update)
+      body.append(facts([
+        ["Mean change in log probability", attempt.update.logprob_delta],
+        ["Weighted assistant tokens", attempt.update.tokens],
+        ["Total absolute token weight", attempt.update.absolute_weight],
+      ]));
     if (attempt.prompt)
       body.append(
         branch(key + "/prompt", "Instructions", attempt.renderer ?? "", () =>
@@ -642,51 +689,9 @@ function chart(title, subtitle, lines, options = {}) {
   return card;
 }
 
-// Earlier traces only logged scores and total generated lengths. Derive what is
-// measurable, and explicitly label historical budget curves in generated tokens.
 function finishMetrics(step) {
-  const m = step.metrics;
-  const boards = [...step.boards.values()];
-  if (!step.evaluation) {
-    // Historical runs used different denominators for retained and incomplete groups.
-    // Count decisions over the same set of boards so every stacked bar sums to 100%.
-    if (m["sampling/incomplete_fraction"] == null && boards.length && boards.every((b) => b.decision)) {
-      const share = (decision) => boards.filter((b) => b.decision === decision).length / boards.length;
-      m["sampling/incomplete_fraction"] = share("incomplete");
-      m["sampling/all_success_fraction"] = share("all_success");
-      m["sampling/all_failure_fraction"] = share("all_failure");
-      m["rollout/fraction_boards_with_signal"] = share("retained");
-    }
-    if (m["time/seconds"] > 0)
-      m["time/games_per_hour"] ??= (3600 * m["rollout/attempts_launched"]) / m["time/seconds"];
-    return;
-  }
   const schedule = state.config.eval_boards_per_size ?? {};
-  step.small = schedule[step.initial] < Math.max(...Object.values(schedule));
-  if (m["eval/all/boards"] != null) return;
-  const groups = boards.map((b) => [...b.attempts.values()]);
-  if (!groups.length || groups.some((g) => g.length !== step.attempts)) return;
-  const wins = groups.map((g) => g.filter((a) => a.reward === 1).length);
-  const avg = (a) => a.reduce((sum, v) => sum + v, 0) / a.length;
-  m["eval/all/pass@1"] = avg(wins) / step.attempts;
-  if (step.attempts === 2) {
-    m["eval/all/pass@2"] = avg(wins.map((w) => +(w > 0)));
-    m["eval/all/pass^2"] = avg(wins.map((w) => +(w === 2)));
-  }
-  const sizeWins = new Map();
-  boards.forEach((b, i) => {
-    const size = b.puzzle.tiles.length;
-    if (!sizeWins.has(size)) sizeWins.set(size, []);
-    sizeWins.get(size).push(wins[i] / step.attempts);
-  });
-  for (const [size, rates] of sizeWins) m["size/" + size + "/solve_rate"] = avg(rates);
-  const solved = groups.flat().filter((a) => a.reward === 1);
-  step.generatedOnly = solved.some((a) => !Number.isFinite(a.reasoning));
-  const lengths = solved.map((a) =>
-    step.generatedOnly ? a.turns.reduce((s, t) => s + t.generated_tokens, 0) : a.reasoning,
-  );
-  for (let n = 0; n <= 64000; n += 4000)
-    m["eval/all/solved_by_" + n] = lengths.filter((v) => v <= n).length / (groups.length * step.attempts);
+  if (step.evaluation) step.small = schedule[step.initial] < Math.max(...Object.values(schedule));
 }
 
 function diagnostics(steps, evaluations) {
@@ -702,9 +707,39 @@ function diagnostics(steps, evaluations) {
     ["Zero placements", "rollout/zero_placement_rate"],
     ["Excluded games", "rollout/excluded"],
     ["Games per hour", "time/games_per_hour"],
+    ["Adam learning rate", "train/learning_rate"],
     ["Gradient norm", grad],
     ["Pre-update mismatch", "mismatch/all/fraction_outside_0.8_1.2"],
   ];
+  const measured = steps.filter((s) => Number.isFinite(s.metrics["train/effective_boards"]));
+  if (measured.length) {
+    const metric = (name, key, color) => series(measured, "train/" + key, name, colors[color]);
+    body.append(
+      el("h3", "", "After the weight update"),
+      el("p", "muted", "Positive values mean the sampled tokens became more likely. These measurements use the games that trained the model."),
+      el("div", "charts",
+        chart("Log probability by outcome", "Mean change in nats per trained token", [
+          metric("Wins", "logprob_delta/win", 0), metric("Losses", "logprob_delta/loss", 2),
+        ]),
+        chart("Log probability by action", "Mean change in nats per trained token", [
+          metric("Reasoning", "logprob_delta/reasoning", 1), metric("Tool calls", "logprob_delta/tool", 3),
+        ]),
+        chart("Update direction", "Positive means the update followed the advantages on balance", [
+          metric("Advantage-weighted change", "advantage_weighted_logprob_delta", 0),
+        ]),
+        chart("Winning games reinforced", "Share with higher mean log probability after Adam", [
+          metric("Wins reinforced", "wins_reinforced", 0),
+        ], {rate: true}),
+        chart("Board diversity", "Effective count accounts for unequal token weights", [
+          series(measured, "sampling/boards_retained", "Retained", colors[1]),
+          metric("Effective", "effective_boards", 0),
+        ]),
+        chart("Largest board share", "Share of absolute token weight from a single board", [
+          metric("Largest share", "largest_board_share", 2),
+        ], {rate: true}),
+      ),
+    );
+  }
   if (latest) {
     body.append(
       facts(
@@ -759,6 +794,7 @@ function metricsPage() {
     );
   const split = state.config.train_sizes;
   const latest = evaluations.at(-1);
+  const attempts = latest?.attempts ?? state.config.eval_attempts ?? 2;
   const evalBoardCount = latest?.metrics["eval/all/boards"];
   const mixedEvaluationSizes = evaluations.some((step) => step.small);
   const top = el(
@@ -784,7 +820,7 @@ function metricsPage() {
       select(
         [
           ["all", "All evaluation sizes"],
-          ["seen", "Training sizes · " + split.join(", ")],
+          ["seen", "Training sizes · " + sizes.filter((n) => split.includes(n)).join(", ")],
           ["unseen", "Unseen sizes · " + sizes.filter((n) => !split.includes(n)).join(", ")],
         ],
         cohort,
@@ -811,7 +847,6 @@ function metricsPage() {
       .map(([k, y]) => ({ x: Number(k.split("_").at(-1)), y, step: s }))
       .sort((a, b) => a.x - b.x),
   );
-  const legacy = evaluations.some((s) => s.generatedOnly);
   const signal = [
     ["rollout/fraction_boards_with_signal", "Mixed", colors[0]],
     ["sampling/all_success_fraction", "All wins", "#87bfb4"],
@@ -836,11 +871,13 @@ function metricsPage() {
     ),
     chart(
       "Evaluation performance",
-      "Single attempt, at least one win, and both wins · timeouts count as losses",
+      state.config.published
+        ? "Verified scores · 14 verifier timeouts recovered from saved moves at update 225"
+        : "Single attempt, at least one win, and wins on every attempt · missing scores count as losses",
       [
         series(evaluations, prefix + "pass@1", "Pass@1", colors[0]),
-        series(evaluations, prefix + "pass@2", "Pass@2", colors[1]),
-        series(evaluations, prefix + "pass^2", "Pass²", colors[2]),
+        series(evaluations, prefix + "pass@" + attempts, "Pass@" + attempts, colors[1]),
+        series(evaluations, prefix + "pass^" + attempts, "Pass^" + attempts, colors[2]),
       ],
       { rate: true, axis: "Update" },
     ),
@@ -863,13 +900,15 @@ function metricsPage() {
       series(steps, "rollout/mean_tokens_loss", "Losses", colors[2]),
     ]),
     chart(
-      legacy ? "Generation efficiency" : "Reasoning efficiency",
-      legacy
-        ? "Historical trace · total generated tokens, including actions"
-        : "Share solved within each reasoning-token budget · all attempts",
+      "Reasoning efficiency",
+      "Share solved within each reasoning-token budget · all attempts",
       byBudget,
       { rate: true, axis: "Tokens", fixedTicks: [0, 16000, 32000, 48000, 64000] },
     ),
+    chart("Forced placements", "Share of games with a forced tool header",
+      smoothed(steps, "rollout/forced_game_rate"), rates),
+    chart("Dead ends", "Share of scored games that reached an unsolvable state",
+      smoothed(steps, "rollout/dead_end_rate"), rates),
     chart(
       "Entropy",
       "Mean sampled surprisal · nats per generated token",
@@ -895,7 +934,7 @@ function metricsPage() {
         (mixedEvaluationSizes ? " Hollow markers indicate smaller evaluations." : "") +
         " Select a point to open its trace.",
     ),
-    branch("diagnostics", "Diagnostics", "Failure modes, variance, throughput and optimizer metrics", () =>
+    branch("diagnostics", "Diagnostics", "Update direction, board diversity, failure modes and throughput", () =>
       diagnostics(steps, evaluations),
     ),
   );
@@ -933,6 +972,7 @@ async function poll() {
     const batch = await response.json();
     for (const event of batch.events) ingest(event);
     cursor = batch.after;
+    if (batch.complete) delay = null;
     // Keep the charts interactive while individual game events stream in.
     const changed = batch.events.some(e => e.event.startsWith("run_") || e.event === "step_finished");
     if (batch.events.length && (location.hash !== "#metrics" || changed)) render();
@@ -943,7 +983,7 @@ async function poll() {
     notice.textContent = error.message + " · reconnecting";
     delay = 2500;
   } finally {
-    setTimeout(poll, delay);
+    if (delay !== null) setTimeout(poll, delay);
   }
 }
 window.addEventListener("hashchange", render);

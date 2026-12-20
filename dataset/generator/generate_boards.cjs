@@ -82,13 +82,12 @@ function generate(split, dominoes, family, start, count) {
   }
 }
 
-// Preserve the previous held-out boards for direct comparisons. For sizes
-// 8–14 the test set continues the training seed stream, skipping the first 200.
-for (const size of [8, 10, 12, 14, 16, 18]) {
+// Keep the original test boards. Size 14 continues the training seed stream.
+for (const size of [14, 16, 18, 20]) {
   generate('train', size, 'inkling-v1', 1, 200);
 }
-for (const size of [8, 10, 12, 14, 16, 18, 20, 24]) {
-  generate('test', size, size <= 14 ? 'inkling-v1' : 'transfer-v1', 201, 20);
+for (const size of [14, 16, 18, 20, 24]) {
+  generate('test', size, size === 14 ? 'inkling-v1' : 'transfer-v1', 201, 20);
 }
 
 fs.mkdirSync(boardDir, {recursive:true});

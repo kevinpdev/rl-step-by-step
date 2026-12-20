@@ -1,0 +1,46 @@
+{
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "seed": 0,
+  "rank": 16,
+  "learning_rate": 3e-05,
+  "effort": 0.1,
+  "updates": 225,
+  "concurrency": 15,
+  "max_reasoning_tokens_per_turn": null,
+  "loss": "importance_sampling",
+  "inner_epochs": 1,
+  "checkpoint_interval": 5,
+  "train_sizes": [
+    14,
+    16,
+    18,
+    20
+  ],
+  "test_sizes": [
+    14,
+    16,
+    18,
+    20,
+    24
+  ],
+  "attempts_per_board": 6,
+  "sampling_strategy": "uniform",
+  "truncation_weight": 1.0,
+  "trajectory_normalization": "none",
+  "rolling_recovery": true,
+  "credit_assignment": "trajectory",
+  "dead_end_planning_weight": null,
+  "length_penalty": "none",
+  "eval_attempts": 3,
+  "eval_boards_per_size": {
+    "0": 20,
+    "100": 20,
+    "225": 20
+  },
+  "placement_response": "compact",
+  "max_reasoning_tokens_per_game": 50000,
+  "context_reserve": 8192,
+  "temperature": 1.0,
+  "sampling_changes": [],
+  "evaluation_only": true
+}

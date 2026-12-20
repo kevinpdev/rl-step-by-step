@@ -1,4 +1,8 @@
-"""Board data and the search for a legal completion."""
+"""Model a partial Pips board as a CP-SAT problem.
+
+A Boolean decision chooses a tile and its two cells. These same decisions
+determine both which cells are covered and which pip values each region sees.
+"""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -6,9 +10,9 @@ from functools import cached_property
 
 from ortools.sat.python import cp_model
 
-
 GRID_SIZE = 8  # Default for board files that omit "size".
 MAX_PIPS = 6
+SOLVER_TIMEOUT_SECONDS = 20
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,8 @@ class Region:
 
 @dataclass(frozen=True)
 class Placement:
+    """A zero-based tile index and the cells receiving its left and right values."""
+
     tile: int
     first: int
     second: int
@@ -43,6 +49,8 @@ class Placement:
 
 @dataclass(frozen=True)
 class Puzzle:
+    """Cells use row-major indices. Only cells listed in a region are playable."""
+
     tiles: tuple[tuple[int, int], ...]
     regions: tuple[Region, ...]
     size: int = GRID_SIZE
@@ -80,6 +88,58 @@ class CompletionUndecided(Exception):
     """The solver did not determine whether the position can be completed."""
 
 
+def add_tile_choices(model, puzzle, board, remaining_tiles, empty_cells):
+    """Choose one placement per tile and index its two contributions by cell."""
+    choices = {}
+    choices_by_cell = defaultdict(list)
+
+    for tile in sorted(remaining_tiles):
+        left, right = puzzle.tiles[tile]
+        tile_choices = []
+        for first in empty_cells:
+            for second in puzzle.neighbors[first]:
+                if board[second] is not None:
+                    continue
+                # Flipping a double gives the same placement. Encode it once.
+                if left == right and first > second:
+                    continue
+
+                move = Placement(tile, first, second)
+                selected = model.new_bool_var(f"tile_{tile}_at_{first}_{second}")
+                choices[move] = selected
+                tile_choices.append(selected)
+                choices_by_cell[first].append((selected, left))
+                choices_by_cell[second].append((selected, right))
+        model.add_exactly_one(tile_choices)
+
+    return choices, choices_by_cell
+
+
+def add_cell_values(model, board, empty_cells, choices_by_cell):
+    """Combine fixed pip counts and variables for cells still to be filled."""
+    values = list(board)
+    for cell in empty_cells:
+        model.add_exactly_one(selected for selected, _ in choices_by_cell[cell])
+        values[cell] = model.new_int_var(0, MAX_PIPS, f"pips_at_{cell}")
+        # Exactly one Boolean is true, so only that tile half contributes.
+        model.add(values[cell] == sum(selected * pips for selected, pips in choices_by_cell[cell]))
+
+    return values
+
+
+def add_region_clues(model, regions, values):
+    for region in regions:
+        pips = [values[cell] for cell in region.cells]
+        match region.rule:
+            case "sum =":
+                model.add(sum(pips) == region.target)
+            case "all equal":
+                for value in pips[1:]:
+                    model.add(value == pips[0])
+            case "all different":
+                model.add_all_different(pips)
+
+
 def complete(
     puzzle: Puzzle,
     fixed: tuple[Placement, ...] = (),
@@ -92,6 +152,7 @@ def complete(
         board[move.first], board[move.second] = puzzle.tiles[move.tile]
         remaining_tiles.remove(move.tile)
 
+    # A violated clue proves a dead end without a solver call.
     if not all(region.feasible(board) for region in puzzle.regions):
         return None
     if not remaining_tiles:
@@ -99,58 +160,23 @@ def complete(
 
     empty_cells = [cell for cell in puzzle.neighbors if board[cell] is None]
     model = cp_model.CpModel()
-    choices = {}
-    cover = defaultdict(list)
+    choices, choices_by_cell = add_tile_choices(model, puzzle, board, remaining_tiles, empty_cells)
+    values = add_cell_values(model, board, empty_cells, choices_by_cell)
+    add_region_clues(model, puzzle.regions, values)
 
-    # A Boolean marks each way of placing a specific tile on two empty cells.
-    for tile in sorted(remaining_tiles):
-        left, right = puzzle.tiles[tile]
-        tile_choices = []
-        for first in empty_cells:
-            for second in puzzle.neighbors[first]:
-                if board[second] is not None:
-                    continue
-                if left == right and first > second:
-                    continue
-
-                move = Placement(tile, first, second)
-                selected = model.new_bool_var(f"tile_{tile}_at_{first}_{second}")
-                choices[move] = selected
-                tile_choices.append(selected)
-                cover[first].append((selected, left))
-                cover[second].append((selected, right))
-        model.add_exactly_one(tile_choices)
-
-    # Every empty cell is covered once and takes the pips of its selected tile half.
-    values = list(board)
-    for cell in empty_cells:
-        model.add_exactly_one(selected for selected, _ in cover[cell])
-        values[cell] = model.new_int_var(0, MAX_PIPS, f"pips_at_{cell}")
-        model.add(values[cell] == sum(selected * pips for selected, pips in cover[cell]))
-
-    for region in puzzle.regions:
-        pips = [values[cell] for cell in region.cells]
-        match region.rule:
-            case "sum =":
-                model.add(sum(pips) == region.target)
-            case "all equal":
-                for value in pips[1:]:
-                    model.add(value == pips[0])
-            case "all different":
-                model.add_all_different(pips)
-
-    # Reuse parts of the previous plan when those moves are still available.
+    # Hints guide the search. The solver may still choose a different solution.
     for move in hint:
         if move in choices:
             model.add_hint(choices[move], 1)
 
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 1
-    solver.parameters.max_time_in_seconds = 20
+    solver.parameters.max_time_in_seconds = SOLVER_TIMEOUT_SECONDS
     status = solver.solve(model)
 
     if status == cp_model.INFEASIBLE:
         return None
+    # A timeout leaves feasibility open. The server can reject the request safely.
     if status == cp_model.UNKNOWN:
         raise CompletionUndecided("The solver could not certify that placement in time.")
     if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):

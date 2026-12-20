@@ -14,14 +14,13 @@ from shutil import copytree, ignore_patterns
 from template.environment.pips import cell_name
 from template.environment.puzzle import MAX_PIPS, CompletionUndecided, Puzzle, complete
 
-
-PIPS_DIR = Path(__file__).resolve().parent
-DATASET_DIR = PIPS_DIR.parent / "dataset"
+GENERATOR_DIR = Path(__file__).resolve().parent
+DATASET_DIR = GENERATOR_DIR.parent
 RULES = {"sum =", "all equal", "all different"}
 
 
-def solve_script(board_data: bytes) -> str:
-    puzzle = Puzzle.from_dict(json.loads(board_data))
+def validate_puzzle(puzzle: Puzzle) -> None:
+    """Catch malformed tiles, clues and cell assignments before invoking CP-SAT."""
     if type(puzzle.size) is not int or not 1 <= puzzle.size <= 26:
         raise ValueError("Board size must fit the A–Z row labels.")
 
@@ -38,14 +37,17 @@ def solve_script(board_data: bytes) -> str:
             type(cell) is not int or not 0 <= cell < puzzle.size**2 for cell in region.cells
         ):
             raise ValueError("Each region needs valid cell indexes inside the board.")
-        if region.rule not in RULES or (
-            region.rule == "sum =" and type(region.target) is not int
-        ):
+        if region.rule not in RULES or (region.rule == "sum =" and type(region.target) is not int):
             raise ValueError("Use all equal, all different, or an exact integer sum.")
         cells.extend(region.cells)
     if len(set(cells)) != len(cells) or len(cells) != 2 * len(puzzle.tiles):
         raise ValueError("Each playable cell must belong to one region, with two cells per tile.")
 
+
+def solve_script(board_data: bytes) -> str:
+    """Use a solver witness to build Harbor's reference solution for this task."""
+    puzzle = Puzzle.from_dict(json.loads(board_data))
+    validate_puzzle(puzzle)
     moves = complete(puzzle)
     if moves is None:
         raise ValueError("The board has no solution.")
@@ -59,7 +61,8 @@ def solve_script(board_data: bytes) -> str:
 
 
 def task_boards() -> Iterator[tuple[Path, bytes]]:
-    boards_dir = PIPS_DIR / "boards"
+    """Yield the split-relative task path and the JSON to copy into its game server."""
+    boards_dir = GENERATOR_DIR / "boards"
     for split in ("train", "test"):
         manifest = boards_dir / f"{split}.jsonl"
 
@@ -79,7 +82,7 @@ def task_boards() -> Iterator[tuple[Path, bytes]]:
 
 
 def main() -> None:
-    # Solve every board before writing any task.
+    # Validate the entire dataset before touching any existing task directories.
     tasks = {}
     seen_names = set()
     for relative_path, board_data in task_boards():
@@ -92,13 +95,13 @@ def main() -> None:
             raise SystemExit(f"{relative_path}: {error}") from error
 
     if not tasks:
-        raise SystemExit("No board files found in pips/boards/.")
+        raise SystemExit("No board files found in dataset/generator/boards/.")
 
     counts = Counter()
     for relative_path, (board_data, script) in tasks.items():
         task_dir = DATASET_DIR / relative_path
         copytree(
-            PIPS_DIR / "template",
+            GENERATOR_DIR / "template",
             task_dir,
             dirs_exist_ok=True,
             ignore=ignore_patterns("__pycache__", ".DS_Store"),
@@ -111,7 +114,7 @@ def main() -> None:
 
         parent = relative_path.parent
         destination = DATASET_DIR / parent
-        counts[str(destination.relative_to(PIPS_DIR.parent))] += 1
+        counts[str(destination.relative_to(DATASET_DIR.parent))] += 1
 
     for destination, count in counts.items():
         print(f"Built {count} tasks in {destination}/")
