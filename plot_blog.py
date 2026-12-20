@@ -1,5 +1,6 @@
-"""Run 'uv run plot_blog.py' to rebuild the blog charts from saved results."""
+"""Run 'uv run plot_blog.py' to rebuild the charts and refresh notebook attachments."""
 
+import base64
 import csv
 import json
 from collections import defaultdict
@@ -36,6 +37,25 @@ STYLE = {
     "lines.markersize": 9,
     "legend.frameon": False,
 }
+
+
+def refresh_attachments():
+    """Keep the notebook portable when copied to personal-site without assets/."""
+    path = ROOT / "blog.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    assets = {asset.name: asset for asset in ASSETS.glob("*.png")}
+    changed = False
+    for cell in notebook["cells"]:
+        for name, data in cell.get("attachments", {}).items():
+            if name not in assets:
+                continue
+            encoded = base64.b64encode(assets[name].read_bytes()).decode("ascii")
+            if data.get("image/png") != encoded:
+                data["image/png"] = encoded
+                changed = True
+    if changed:
+        path.write_text(json.dumps(notebook, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        print(f"Updated images in {path}")
 
 
 def load_scores(update):
@@ -358,3 +378,4 @@ if __name__ == "__main__":
         plot_pass_comparison(scores)
         plot_reasoning_comparison(games)
         plot_step_comparison(games)
+    refresh_attachments()
