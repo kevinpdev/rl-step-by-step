@@ -1,4 +1,8 @@
-"""Save numbered PNG snapshots of one Pips game."""
+"""Render one game as a sequence of PNGs for the debugger.
+
+BoardTrace.capture() receives the server's public snapshot. render_board()
+lays out the grid and clues side by side, with the domino tray below.
+"""
 
 import logging
 from contextlib import suppress
@@ -27,6 +31,7 @@ REGION_COLORS = (
     "#eadfa8",
     "#d9d8c9",
 )
+
 # Index by pip count. Each pair is a horizontal and vertical offset from center.
 PIP_POSITIONS = (
     (),
@@ -167,6 +172,7 @@ def draw_tray(draw, state: dict, width: int, top: int) -> None:
     )
     tile_width = (width - 2 * MARGIN) // TRAY_COLUMNS
 
+    # Keep used tiles in their slots so the tray stays aligned across frames.
     for index, (left, right) in enumerate(state["tiles"]):
         row, column = divmod(index, TRAY_COLUMNS)
         x = MARGIN + column * tile_width
@@ -219,9 +225,12 @@ def event_label(state: dict, event: str) -> str:
         first = cell_name(move["first"], state["size"])
         second = cell_name(move["second"], state["size"])
         return f"Placed T{move['tile'] + 1}  {first} to {second}"
-    return {"start": "Opening board", "show": "Viewed board", "rejected": "Placement rejected"}[
-        event
-    ]
+    labels = {
+        "start": "Opening board",
+        "show": "Viewed board",
+        "rejected": "Placement rejected",
+    }
+    return labels[event]
 
 
 def render_board(state: dict, event: str, detail: str) -> Image.Image:

@@ -1,10 +1,17 @@
-.DS_Store
+# Local environment and caches
 .env
 .venv/
+.DS_Store
 __pycache__/
 .ipynb_checkpoints/
 *.egg-info/
+
+# Harbor tasks built from dataset/boards/ and task/
 /dataset/train/
 /dataset/test/
+
+# Private runs and generated analysis outputs
 /jobs/
 /archive/
+/results/plots/
+/results/judge/

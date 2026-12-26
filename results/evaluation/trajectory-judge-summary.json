@@ -1,0 +1,193 @@
+{
+  "model": "z-ai/glm-5.3-flash",
+  "version": "f69a45505adae0a9e899d015b8e0cb409e93fd2db362c2d861ae6d26bf8dfdb8",
+  "timing_rule": "Without a pips_place request, planning and verification count as unclear.",
+  "checkpoints": {
+    "eval-000": {
+      "expected": 300,
+      "judged": 300,
+      "no_placement": 2,
+      "counts": {
+        "decomposition": {
+          "geometry_first": 123,
+          "values_first": 21,
+          "joint": 156,
+          "unclear": 0
+        },
+        "planning": {
+          "complete_solution": 119,
+          "partial_solution": 83,
+          "single_move": 96,
+          "unclear": 2
+        },
+        "verification": {
+          "full": 100,
+          "partial": 94,
+          "none_observed": 104,
+          "unclear": 2
+        },
+        "backtracking": {
+          "global": 22,
+          "local": 164,
+          "none_observed": 114,
+          "unclear": 0
+        }
+      },
+      "percentages": {
+        "decomposition": {
+          "geometry_first": 41.0,
+          "values_first": 7.0,
+          "joint": 52.0,
+          "unclear": 0.0
+        },
+        "planning": {
+          "complete_solution": 39.7,
+          "partial_solution": 27.7,
+          "single_move": 32.0,
+          "unclear": 0.7
+        },
+        "verification": {
+          "full": 33.3,
+          "partial": 31.3,
+          "none_observed": 34.7,
+          "unclear": 0.7
+        },
+        "backtracking": {
+          "global": 7.3,
+          "local": 54.7,
+          "none_observed": 38.0,
+          "unclear": 0.0
+        }
+      },
+      "observed": {
+        "tokens_before": 6027255,
+        "tokens_total": 8147705,
+        "board_rechecks": 62
+      }
+    },
+    "eval-100": {
+      "expected": 300,
+      "judged": 300,
+      "no_placement": 1,
+      "counts": {
+        "decomposition": {
+          "geometry_first": 198,
+          "values_first": 27,
+          "joint": 75,
+          "unclear": 0
+        },
+        "planning": {
+          "complete_solution": 232,
+          "partial_solution": 36,
+          "single_move": 31,
+          "unclear": 1
+        },
+        "verification": {
+          "full": 203,
+          "partial": 61,
+          "none_observed": 35,
+          "unclear": 1
+        },
+        "backtracking": {
+          "global": 29,
+          "local": 211,
+          "none_observed": 60,
+          "unclear": 0
+        }
+      },
+      "percentages": {
+        "decomposition": {
+          "geometry_first": 66.0,
+          "values_first": 9.0,
+          "joint": 25.0,
+          "unclear": 0.0
+        },
+        "planning": {
+          "complete_solution": 77.3,
+          "partial_solution": 12.0,
+          "single_move": 10.3,
+          "unclear": 0.3
+        },
+        "verification": {
+          "full": 67.7,
+          "partial": 20.3,
+          "none_observed": 11.7,
+          "unclear": 0.3
+        },
+        "backtracking": {
+          "global": 9.7,
+          "local": 70.3,
+          "none_observed": 20.0,
+          "unclear": 0.0
+        }
+      },
+      "observed": {
+        "tokens_before": 8913656,
+        "tokens_total": 9660034,
+        "board_rechecks": 16
+      }
+    },
+    "eval-225": {
+      "expected": 300,
+      "judged": 300,
+      "no_placement": 5,
+      "counts": {
+        "decomposition": {
+          "geometry_first": 238,
+          "values_first": 24,
+          "joint": 38,
+          "unclear": 0
+        },
+        "planning": {
+          "complete_solution": 276,
+          "partial_solution": 11,
+          "single_move": 8,
+          "unclear": 5
+        },
+        "verification": {
+          "full": 254,
+          "partial": 31,
+          "none_observed": 10,
+          "unclear": 5
+        },
+        "backtracking": {
+          "global": 40,
+          "local": 224,
+          "none_observed": 36,
+          "unclear": 0
+        }
+      },
+      "percentages": {
+        "decomposition": {
+          "geometry_first": 79.3,
+          "values_first": 8.0,
+          "joint": 12.7,
+          "unclear": 0.0
+        },
+        "planning": {
+          "complete_solution": 92.0,
+          "partial_solution": 3.7,
+          "single_move": 2.7,
+          "unclear": 1.7
+        },
+        "verification": {
+          "full": 84.7,
+          "partial": 10.3,
+          "none_observed": 3.3,
+          "unclear": 1.7
+        },
+        "backtracking": {
+          "global": 13.3,
+          "local": 74.7,
+          "none_observed": 12.0,
+          "unclear": 0.0
+        }
+      },
+      "observed": {
+        "tokens_before": 7576326,
+        "tokens_total": 7642516,
+        "board_rechecks": 1
+      }
+    }
+  }
+}

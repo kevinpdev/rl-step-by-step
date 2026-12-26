@@ -1,5 +1,7 @@
+# Harbor runs the agent's CLI commands here. The board stays on the game server.
 FROM python:3.13-slim
 RUN pip install --no-cache-dir ortools==9.15.6755
+
 WORKDIR /app
 COPY pips.py .
 RUN chmod +x /app/pips.py && ln -s /app/pips.py /usr/local/bin/pips

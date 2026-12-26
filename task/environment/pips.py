@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Command-line client for viewing the Pips board and placing a tile."""
+"""Translate the agent's commands into requests to the game container.
+
+'pips show' prints the full board. 'pips place T1 A1 A2' prints only the
+affected regions and game status to keep the next prompt short.
+"""
 
 import argparse
 import json
@@ -13,6 +17,7 @@ GRID_SIZE = 8
 TILE_COUNT = GRID_SIZE**2 // 2
 
 
+# The CLI uses A1 and T1. The server numbers both cells and tiles from zero.
 def cell_name(index: int, size: int = GRID_SIZE) -> str:
     row, column = divmod(index, size)
     return f"{chr(ord('A') + row)}{column + 1}"
@@ -85,6 +90,23 @@ def placed_values(state: dict) -> dict[int, int]:
     return values
 
 
+def print_clues(regions: list[dict], size: int) -> None:
+    region_clues = []
+    for number, region in enumerate(regions, start=1):
+        coordinates = ", ".join(cell_name(cell, size) for cell in region["cells"])
+        clue = region["rule"]
+        target = region["target"]
+        if target is not None:
+            clue += f" {target}"
+        region_clues.append((f"R{number} ({coordinates})", clue))
+
+    heading = "Region (coordinates)"
+    label_width = max([len(heading)] + [len(label) for label, _ in region_clues])
+    print(f"  {heading:<{label_width}}  Clue")
+    for label, clue in region_clues:
+        print(f"  {label:<{label_width}}  {clue}")
+
+
 def print_board(state: dict) -> None:
     size = state["size"]
     regions = state["regions"]
@@ -114,20 +136,7 @@ def print_board(state: dict) -> None:
     print("  [R1 .] empty in region R1   [R1 2] two pips in R1   -- outside the board")
 
     print("\nRegion clues")
-    region_clues = []
-    for number, region in enumerate(regions, start=1):
-        coordinates = ", ".join(cell_name(cell, size) for cell in region["cells"])
-        clue = region["rule"]
-        target = region["target"]
-        if target is not None:
-            clue += f" {target}"
-        region_clues.append((f"R{number} ({coordinates})", clue))
-
-    heading = "Region (coordinates)"
-    label_width = max([len(heading)] + [len(label) for label, _ in region_clues])
-    print(f"  {heading:<{label_width}}  Clue")
-    for label, clue in region_clues:
-        print(f"  {label:<{label_width}}  {clue}")
+    print_clues(regions, size)
 
     remaining_tiles = [
         f"T{tile + 1} {left}|{right}"

@@ -78,6 +78,8 @@ h3 {
   font-size: 14px;
   font-weight: 600;
 }
+
+/* Trace tree and expandable details */
 .tree {
   border: 1px solid var(--rule);
   border-radius: 4px;
@@ -149,6 +151,8 @@ h3 {
 .leaf p {
   margin: 5px 0 8px;
 }
+
+/* Board replay */
 .board {
   display: grid;
   gap: 3px;
@@ -225,6 +229,8 @@ a {
 .facts dd {
   margin: 0;
 }
+
+/* Metrics dashboard */
 .dashboard {
   max-width: 1240px;
   margin: auto;
@@ -246,6 +252,8 @@ a {
   border-radius: 5px;
   color: var(--ink);
 }
+
+/* SVG charts and interactive legends */
 .charts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -320,15 +328,8 @@ a {
   min-height: 145px;
   font-size: 12px;
 }
-@media (max-width: 850px) {
-  .charts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .chart {
-    padding: 12px;
-  }
-}
 
+/* Shared layout and controls */
 .stack {
   display: grid;
   gap: 16px;
@@ -354,6 +355,17 @@ select {
 #notice {
   color: #9a3322;
 }
+
+/* Narrow screens */
+@media (max-width: 850px) {
+  .charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .chart {
+    padding: 12px;
+  }
+}
+
 @media (max-width: 620px) {
   header {
     padding: 0 12px;

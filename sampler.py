@@ -1,4 +1,8 @@
-"""Limit Inkling reasoning across a game while preserving sampled token IDs."""
+"""Enforce Inkling's reasoning budget across the entire game.
+
+When the budget runs out, CappedSampler starts a placement call. The model
+chooses its arguments. train.pack() masks the inserted header during training.
+"""
 
 import math
 from types import SimpleNamespace
@@ -59,22 +63,26 @@ class CappedSampler:
             raise ValueError("Incomplete Tinker continuation")
         return sequence
 
+    @staticmethod
+    def _reasoning_left(prompt_ids, token_limit):
+        """Keep room for moves and feedback even if the game still has reasoning tokens."""
+        game_budget = REASONING_BUDGET - reasoning_tokens(prompt_ids)
+        context_budget = token_limit - CONTEXT_RESERVE
+        return max(0, min(game_budget, context_budget))
+
     async def sample(self, prompt, num_samples, sampling_params):
         """Return one reply with offsets marking every header inserted by the host."""
         assert num_samples == 1 and list(sampling_params.stop) == [STOP]
         prompt_ids = prompt.to_ints()
         token_limit = sampling_params.max_tokens
-        game_budget = REASONING_BUDGET - reasoning_tokens(prompt_ids)
-        context_budget = token_limit - CONTEXT_RESERVE
-        reasoning_left = max(0, min(game_budget, context_budget))
+        reasoning_left = self._reasoning_left(prompt_ids, token_limit)
 
         reply_ids = []
         logprobs = []
         forced_spans = []
 
         def insert_header(header):
-            # The model still samples the tile and both cells. Zero log probabilities
-            # keep positions aligned, and train.pack masks these exact offsets.
+            # Keep one log probability per token. Spans are [start, end) within this reply.
             start = len(reply_ids)
             reply_ids.extend(header)
             logprobs.extend([0.0] * len(header))
@@ -98,6 +106,7 @@ class CappedSampler:
 
             prefix = tinker.ModelInput.from_ints(prompt_ids + reply_ids) if reply_ids else prompt
             sequence = await self._sample_chunk(prefix, sampling_params, chunk_limit)
+
             for token, logprob in zip(sequence.tokens, sequence.logprobs, strict=True):
                 if token == THINK and reasoning_left == 0:
                     break
@@ -127,7 +136,7 @@ class CappedSampler:
             if sequence.stop_reason != "length":
                 stop_reason = sequence.stop_reason
                 break
-            # A chunk can end in the middle of tool JSON. Continue from its exact IDs.
+            # A chunk can end mid-call. Continue from the exact tokens collected so far.
 
         forced_count = sum(end - start for start, end in forced_spans)
         if len(reply_ids) == forced_count:

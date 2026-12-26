@@ -1,4 +1,8 @@
-"""Keep one game in memory and serve it over HTTP."""
+"""Run one Harbor trial's puzzle in the game container.
+
+GET /state shows the public board and reward. POST /place commits a legal
+move. The server keeps a possible solution private to check the next move.
+"""
 
 import json
 from dataclasses import asdict
@@ -24,6 +28,7 @@ class Game:
         self.finished = False
 
     def snapshot(self) -> dict:
+        """Return the same public state to the CLI, verifier and frame renderer."""
         # A dead end can fill the last cells. Count only moves that preserve a solution.
         solved = self.viable_placements == len(self.puzzle.tiles)
         state = {
@@ -40,6 +45,7 @@ class Game:
         return state
 
     def validate_move(self, move: Placement) -> None:
+        """Check legality first. Even a legal placement can make the puzzle unsolvable."""
         if self.finished:
             raise ValueError(GAME_OVER_MESSAGE)
 
@@ -68,6 +74,7 @@ class Game:
         # A double has identical ends and works in either orientation.
         left, right = self.puzzle.tiles[move.tile]
         reverse_move = Placement(move.tile, move.second, move.first)
+        # Any move in the cached solution leaves the other moves valid in any order.
         follows_solution = move in self.remaining_solution or (
             left == right and reverse_move in self.remaining_solution
         )
@@ -78,8 +85,7 @@ class Game:
         return complete(self.puzzle, (*self.placements, move), hint=self.remaining_solution)
 
     def place(self, move: Placement) -> None:
-        # Check the move before mutating state. Invalid requests and solver timeouts
-        # leave the board unchanged, whereas a legal dead end ends the game.
+        # Resolve the move before committing it so a solver timeout leaves the board intact.
         self.validate_move(move)
         continuation = self._continuation(move)
         self.placements.append(move)

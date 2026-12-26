@@ -1,4 +1,8 @@
-"""Run Harbor games and evaluate saved Inkling samplers on held-out Pips boards."""
+"""Evaluate saved Inkling samplers on held-out Pips boards.
+
+full_evaluate() loads the requested checkpoints. evaluate() also runs during
+training on a smaller test set. Both use collect() to group games by board.
+"""
 
 import argparse
 import asyncio
@@ -33,6 +37,100 @@ FULL_EVAL_UPDATES = (0, 100, 225)
 REASONING_BUDGETS = sorted({*range(0, 64_000 + 1, 4_000), REASONING_BUDGET})
 
 
+@dataclass
+class Game:
+    """One Harbor attempt. A reward of zero is a loss and None means scoring failed."""
+
+    reward: float | None = None
+    error: str | None = None
+    turns: list[Metrics] = field(default_factory=list)
+    generated: int = 0
+    reasoning: int = 0
+    forced_turns: int = 0
+    forced_tokens: int = 0
+    reasoning_to_first_place: int | None = None
+    surprise: float = 0.0
+    placements: int = 0
+    dead_end: bool = False
+    truncated: bool = False
+
+
+async def full_evaluate(job, output, checkpoints, viewer=True):
+    """Use identical inference settings at every checkpoint, including the baseline."""
+    saved = json.loads((job / "samplers.json").read_text())
+    if len(set(checkpoints)) != len(checkpoints) or any(
+        str(update) not in saved for update in checkpoints
+    ):
+        raise ValueError(f"Choose distinct checkpoints from {list(saved)}")
+
+    # Compare checkpoints under the same sampling rules used during training.
+    original = json.loads((job / "config.json").read_text())
+    config = inference_settings()
+    for key in (
+        "model",
+        "effort",
+        "placement_response",
+        "max_reasoning_tokens_per_game",
+        "temperature",
+        "context_reserve",
+        "train_sizes",
+    ):
+        if config[key] != original.get(key):
+            raise ValueError(f"Job differs from the Inkling recipe at {key}")
+
+    test = load_split("test", TEST_SIZES, TEST_BOARDS_PER_SIZE)
+    config.update(
+        evaluation_only=True, eval_boards_per_size=dict.fromkeys(checkpoints, TEST_BOARDS_PER_SIZE)
+    )
+    emit = start_trace(output, config, viewer)
+    try:
+        client = tinker.ServiceClient(display_name=f"{job.name}-full-evaluation")
+        rows = []
+        for update in checkpoints:
+            client_sampler = await client.create_sampling_client(model_path=saved[str(update)])
+            await evaluate(
+                update,
+                test,
+                CappedSampler(client_sampler),
+                output,
+                emit,
+                rows,
+                count=TEST_BOARDS_PER_SIZE,
+            )
+        summary = dict(status="completed", evaluated_updates=checkpoints)
+        write_json(output / "summary.json", summary)
+        emit("run_finished", summary=summary)
+    except BaseException as error:
+        emit("run_failed", reason=str(error) or type(error).__name__)
+        raise
+
+
+async def evaluate(update, test, sampler, output, emit, rows, *, count):
+    """Take the first count boards of each size so every checkpoint sees the same puzzles."""
+    boards = [board for pool in test.values() for board in pool[:count]]
+    step = f"eval-{update:03d}"
+    start = time.monotonic()
+    groups = await collect(
+        boards, EVAL_ATTEMPTS, sampler, output, step, update, emit, training=False
+    )
+    scores = {board.name: [game.reward for game in group] for board, group in groups.items()}
+
+    for board, rewards in scores.items():
+        emit(
+            "board_scored", step=step, board=board, baseline=mean(reward == 1 for reward in rewards)
+        )
+
+    metrics = rollout_metrics(groups)
+    metrics.update(evaluation_metrics(groups))
+    metrics.update(timing_metrics(groups, start))
+    row = dict(update=update, boards_per_size=count, metrics=metrics, boards=scores)
+    rows.append(row)
+    append(output / "evaluations.jsonl", **row)
+    plot_evaluations(output, rows)
+    emit("step_finished", step=step, metrics=metrics, policy_version=update)
+    print(f"Evaluation {update} solved {metrics['rollout/solve_rate']:.1%}", flush=True)
+
+
 def inference_settings() -> dict:
     """Keep the sampling policy and evaluation protocol consistent across checkpoints."""
     return dict(
@@ -56,57 +154,96 @@ def load_split(split, sizes, count):
     if any(len(group) != count for group in boards.values()):
         raise ValueError(
             f"Expected {count} {split} boards per size. "
-            "Rebuild with uv run dataset/generator/build_tasks.py"
+            "Rebuild with uv run dataset/build_tasks.py"
         )
     return boards
 
 
-@dataclass
-class Game:
-    """One Harbor attempt. A reward of zero is a loss and None means scoring failed."""
-
-    reward: float | None = None
-    error: str | None = None
-    turns: list[Metrics] = field(default_factory=list)
-    generated: int = 0
-    reasoning: int = 0
-    forced_turns: int = 0
-    forced_tokens: int = 0
-    reasoning_to_first_place: int | None = None
-    surprise: float = 0.0
-    placements: int = 0
-    dead_end: bool = False
-    truncated: bool = False
+# Shared by evaluation and training
 
 
-def count_placements(step, game: Game) -> None:
-    """Count moves the server accepted, including the move that caused a dead end."""
-    calls = step.tool_calls or []
-    if not calls:
-        return
-    results = {
-        result.source_call_id: json.loads(result.content) for result in step.observation.results
+async def collect(boards, attempts, sampler, output, step, update, emit, *, training):
+    """Run attempts concurrently and return each board’s games in attempt order."""
+    event = partial(emit, step=step)
+    snapshots = {
+        board.name: json.loads((board / "environment/board.json").read_text()) for board in boards
     }
-    for call in calls:
-        if call.function_name != "pips_place":
-            continue
-        if game.placements == 0:
-            game.reasoning_to_first_place = game.reasoning
-        result = results[call.tool_call_id]
-        if result.get("exit_code") == 0:
-            game.placements += 1
-            if "Dead end. This board has no valid completion." in result.get("stdout", ""):
-                game.dead_end = True
-                return
+    event(
+        "step_started",
+        phase="training" if training else "evaluation",
+        policy_version=update,
+        attempts=attempts,
+        boards=snapshots,
+    )
+
+    # Numeric batch IDs and string evaluation IDs share the same trace.
+    step_folder = f"step-{step:03d}" if training else step
+    directory = output / step_folder / "trials"
+    slots = asyncio.Semaphore(CONCURRENCY)
+    tasks_by_board = {}
+    async with asyncio.TaskGroup() as pool:
+        for board in boards:
+            tasks_by_board[board] = [
+                pool.create_task(play(board, attempt, directory, sampler, slots, event, training))
+                for attempt in range(1, attempts + 1)
+            ]
+    # Read the original task lists so a faster trial cannot change its attempt number.
+    return {board: [task.result() for task in tasks] for board, tasks in tasks_by_board.items()}
 
 
-def forced_spans(turn):
-    """Half-open offsets into this reply. Only the host-inserted header has zero loss."""
-    return (turn.extra or {}).get("forced_spans", [])
+async def play(board, number, directory, sampler, slots, event, training):
+    """Harbor owns the environment and verifier. All games share one frozen policy."""
+    emit = partial(event, board=board.name, attempt=number)
+    name = f"{board.name}-{number:02d}"
+    path = directory / name
+    config = TrialConfig(
+        task=TaskConfig(path=board),
+        agent=AgentConfig(
+            import_path="pips_agent:PipsAgent", model_name=INKLING, skip_model_parsing=True
+        ),
+        trial_name=name,
+        trials_dir=directory,
+    )
+
+    # The concurrency limit includes Docker setup and teardown.
+    async with slots:
+        emit("attempt_started", trial_dir=str(path.relative_to(directory.parent.parent)))
+        trial = await Trial.create(config)
+        trial.agent.sampling_client = sampler
+        trial.agent.trace_event = emit
+        result = await trial.run()
+        game = read_game(result, trial.paths.agent_dir, training)
+
+    record_attempt(emit, path, game)
+    return game
 
 
-def forced_count(turn):
-    return sum(end - start for start, end in forced_spans(turn))
+def record_attempt(emit, path: Path, game: Game) -> None:
+    """Link the trace to files relative to this Harbor trial."""
+    files = [
+        "agent/trajectory.json",
+        "agent/model-responses.jsonl",
+        "agent/pips-agent.jsonl",
+        "result.json",
+    ]
+    emit(
+        "attempt_finished",
+        status="excluded" if game.error else "scored",
+        reason=game.error,
+        reward=game.reward,
+        placements=game.placements,
+        dead_end=game.dead_end,
+        truncated=game.truncated,
+        reasoning_tokens=game.reasoning,
+        reasoning_to_first_place=game.reasoning_to_first_place,
+        forced_turns=game.forced_turns,
+        forced_tokens=game.forced_tokens,
+        generated_tokens=game.generated,
+        files=[name for name in files if (path / name).exists()],
+        frames=sorted(
+            str(frame.relative_to(path)) for frame in path.glob("artifacts/board-trace/*/*.png")
+        ),
+    )
 
 
 def read_game(result, agent_dir: Path, training: bool) -> Game:
@@ -155,92 +292,46 @@ def read_game(result, agent_dir: Path, training: bool) -> Game:
     return game
 
 
-async def play(board, number, directory, sampler, slots, event, training):
-    """Harbor owns the environment and verifier. All games share one frozen policy."""
-    emit = partial(event, board=board.name, attempt=number)
-    name = f"{board.name}-{number:02d}"
-    path = directory / name
-    config = TrialConfig(
-        task=TaskConfig(path=board),
-        agent=AgentConfig(
-            import_path="pips_agent:PipsAgent", model_name=INKLING, skip_model_parsing=True
-        ),
-        trial_name=name,
-        trials_dir=directory,
-    )
-    # Hold a slot for the entire lifetime of a trial, including Docker setup and teardown.
-    async with slots:
-        emit("attempt_started", trial_dir=str(path.relative_to(directory.parent.parent)))
-        trial = await Trial.create(config)
-        trial.agent.sampling_client = sampler
-        trial.agent.trace_event = emit
-        result = await trial.run()
-        game = read_game(result, trial.paths.agent_dir, training)
-
-    files = [
-        "agent/trajectory.json",
-        "agent/model-responses.jsonl",
-        "agent/pips-agent.jsonl",
-        "result.json",
-    ]
-    emit(
-        "attempt_finished",
-        status="excluded" if game.error else "scored",
-        reason=game.error,
-        reward=game.reward,
-        placements=game.placements,
-        dead_end=game.dead_end,
-        truncated=game.truncated,
-        reasoning_tokens=game.reasoning,
-        reasoning_to_first_place=game.reasoning_to_first_place,
-        forced_turns=game.forced_turns,
-        forced_tokens=game.forced_tokens,
-        generated_tokens=game.generated,
-        files=[name for name in files if (path / name).exists()],
-        frames=sorted(
-            str(frame.relative_to(path)) for frame in path.glob("artifacts/board-trace/*/*.png")
-        ),
-    )
-    return game
-
-
-async def collect(boards, attempts, sampler, output, step, update, emit, *, training):
-    """Keep attempt order stable even when games finish out of order."""
-    event = partial(emit, step=step)
-    snapshots = {
-        board.name: json.loads((board / "environment/board.json").read_text()) for board in boards
+def count_placements(step, game: Game) -> None:
+    """Count moves the server accepted, including the move that caused a dead end."""
+    calls = step.tool_calls or []
+    if not calls:
+        return
+    results = {
+        result.source_call_id: json.loads(result.content) for result in step.observation.results
     }
-    event(
-        "step_started",
-        phase="training" if training else "evaluation",
-        policy_version=update,
-        attempts=attempts,
-        boards=snapshots,
-    )
-    step_folder = f"step-{step:03d}" if training else step
-    directory = output / step_folder / "trials"
-    slots = asyncio.Semaphore(CONCURRENCY)
-    tasks_by_board = {}
-    async with asyncio.TaskGroup() as pool:
-        for board in boards:
-            tasks_by_board[board] = [
-                pool.create_task(play(board, attempt, directory, sampler, slots, event, training))
-                for attempt in range(1, attempts + 1)
-            ]
-    return {board: [task.result() for task in tasks] for board, tasks in tasks_by_board.items()}
+    for call in calls:
+        if call.function_name != "pips_place":
+            continue
+        if game.placements == 0:
+            game.reasoning_to_first_place = game.reasoning
+        result = results[call.tool_call_id]
+        if result.get("exit_code") == 0:
+            game.placements += 1
+            if "Dead end. This board has no valid completion." in result.get("stdout", ""):
+                game.dead_end = True
+                return
 
 
-def board_size(board: Path) -> int:
-    """Read the domino count from the task name, for example 14 from pips-14-099."""
-    return int(board.name.split("-")[1])
+def forced_spans(turn):
+    """Return [start, end) offsets of headers the sampler inserted in this reply."""
+    return (turn.extra or {}).get("forced_spans", [])
+
+
+def forced_count(turn):
+    return sum(end - start for start, end in forced_spans(turn))
+
+
+# Metrics and checkpoint comparison
 
 
 def rollout_metrics(groups: dict[Path, list[Game]]) -> dict:
-    """Score all attempts before filtering. Show both deadline-aware and scored-only rates."""
+    """Summarize the original games before the trainer filters any boards."""
     games = [game for group in groups.values() for game in group]
     scored = [game for game in games if game.reward is not None]
     if not scored:
         raise RuntimeError("No games scored. Check the Harbor trial logs.")
+
     # The solve rate includes every scheduled attempt. Mean reward excludes
     # trials for which Harbor could not report a valid verifier score.
     wins = sum(game.reward for game in scored)
@@ -253,6 +344,7 @@ def rollout_metrics(groups: dict[Path, list[Game]]) -> dict:
     ]
     win_lengths = [game.generated for game in scored if game.reward]
     loss_lengths = [game.generated for game in scored if not game.reward]
+
     metrics = {
         "rollout/attempts_launched": len(games),
         "rollout/forced_turns": sum(game.forced_turns for game in scored),
@@ -294,7 +386,12 @@ def rollout_metrics(groups: dict[Path, list[Game]]) -> dict:
 def evaluation_metrics(groups: dict[Path, list[Game]]) -> dict:
     """Score all scheduled attempts, counting missing scores as losses."""
     metrics = {}
-    cohorts = {"all": TEST_SIZES, "seen": TRAIN_SIZES, "unseen": set(TEST_SIZES) - set(TRAIN_SIZES)}
+    # Every board is held out. "Seen" refers only to its domino count.
+    cohorts = {
+        "all": TEST_SIZES,
+        "seen": TRAIN_SIZES,
+        "unseen": set(TEST_SIZES) - set(TRAIN_SIZES),
+    }
     for label, sizes in cohorts.items():
         boards = [games for board, games in groups.items() if board_size(board) in sizes]
         if not boards:
@@ -321,6 +418,11 @@ def evaluation_metrics(groups: dict[Path, list[Game]]) -> dict:
     return metrics
 
 
+def board_size(board: Path) -> int:
+    """Read the domino count from the task name, for example 14 from pips-14-099."""
+    return int(board.name.split("-")[1])
+
+
 def timing_metrics(groups, start):
     seconds = time.monotonic() - start
     attempts = sum(len(group) for group in groups.values())
@@ -328,6 +430,7 @@ def timing_metrics(groups, start):
 
 
 def plot_evaluations(output, rows):
+    """Refresh the in-progress run chart. Publication figures live in results/."""
     from matplotlib.figure import Figure
     from matplotlib.ticker import PercentFormatter
 
@@ -353,55 +456,7 @@ def plot_evaluations(output, rows):
     (output / "evaluation.tmp.png").replace(output / "evaluation.png")
 
 
-def write_json(path: Path, value) -> None:
-    """Replace a manifest atomically so a concurrent reader always sees complete JSON."""
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
-    temporary.replace(path)
-
-
-def append(destination: Path, **record) -> None:
-    """Record one timestamped event or metrics row as a single JSON line."""
-    row = {"time": datetime.now(UTC).isoformat(), **record}
-    with destination.open("a") as stream:
-        print(json.dumps(row, allow_nan=False), file=stream)
-
-
-def launch_debugger(trace):
-    with (trace.parent / "debugger.log").open("w") as log:
-        debugger = subprocess.Popen(
-            [sys.executable, str(ROOT / "debugger/server.py"), str(trace), "--follow-parent"],
-            stdout=subprocess.PIPE,
-            stderr=log,
-            text=True,
-            start_new_session=True,
-        )
-        with debugger.stdout as ready:
-            print("Training debugger", ready.readline().strip(), flush=True)
-
-
-async def evaluate(update, test, sampler, output, emit, rows, *, count):
-    """Use the same sorted board subset at every checkpoint."""
-    boards = [board for pool in test.values() for board in pool[:count]]
-    step = f"eval-{update:03d}"
-    start = time.monotonic()
-    groups = await collect(
-        boards, EVAL_ATTEMPTS, sampler, output, step, update, emit, training=False
-    )
-    scores = {board.name: [game.reward for game in group] for board, group in groups.items()}
-    for board, rewards in scores.items():
-        emit(
-            "board_scored", step=step, board=board, baseline=mean(reward == 1 for reward in rewards)
-        )
-    metrics = rollout_metrics(groups)
-    metrics.update(evaluation_metrics(groups))
-    metrics.update(timing_metrics(groups, start))
-    row = dict(update=update, boards_per_size=count, metrics=metrics, boards=scores)
-    rows.append(row)
-    append(output / "evaluations.jsonl", **row)
-    plot_evaluations(output, rows)
-    emit("step_finished", step=step, metrics=metrics, policy_version=update)
-    print(f"Evaluation {update} solved {metrics['rollout/solve_rate']:.1%}", flush=True)
+# Run files and live debugger
 
 
 def start_trace(output, config, viewer, *, resume=None):
@@ -422,51 +477,31 @@ def start_trace(output, config, viewer, *, resume=None):
     return record
 
 
-async def full_evaluate(job, output, checkpoints, viewer=True):
-    """Use identical inference settings at every checkpoint, including the baseline."""
-    saved = json.loads((job / "samplers.json").read_text())
-    if len(set(checkpoints)) != len(checkpoints) or any(
-        str(update) not in saved for update in checkpoints
-    ):
-        raise ValueError(f"Choose distinct checkpoints from {list(saved)}")
-    original = json.loads((job / "config.json").read_text())
-    config = inference_settings()
-    for key in (
-        "model",
-        "effort",
-        "placement_response",
-        "max_reasoning_tokens_per_game",
-        "temperature",
-        "context_reserve",
-        "train_sizes",
-    ):
-        if config[key] != original.get(key):
-            raise ValueError(f"Job differs from the Inkling recipe at {key}")
-    test = load_split("test", TEST_SIZES, TEST_BOARDS_PER_SIZE)
-    config.update(
-        evaluation_only=True, eval_boards_per_size=dict.fromkeys(checkpoints, TEST_BOARDS_PER_SIZE)
-    )
-    emit = start_trace(output, config, viewer)
-    try:
-        client = tinker.ServiceClient(display_name=f"{job.name}-full-evaluation")
-        rows = []
-        for update in checkpoints:
-            client_sampler = await client.create_sampling_client(model_path=saved[str(update)])
-            await evaluate(
-                update,
-                test,
-                CappedSampler(client_sampler),
-                output,
-                emit,
-                rows,
-                count=TEST_BOARDS_PER_SIZE,
-            )
-        summary = dict(status="completed", evaluated_updates=checkpoints)
-        write_json(output / "summary.json", summary)
-        emit("run_finished", summary=summary)
-    except BaseException as error:
-        emit("run_failed", reason=str(error) or type(error).__name__)
-        raise
+def launch_debugger(trace):
+    with (trace.parent / "debugger.log").open("w") as log:
+        debugger = subprocess.Popen(
+            [sys.executable, str(ROOT / "debugger/server.py"), str(trace), "--follow-parent"],
+            stdout=subprocess.PIPE,
+            stderr=log,
+            text=True,
+            start_new_session=True,
+        )
+        with debugger.stdout as ready:
+            print("Training debugger", ready.readline().strip(), flush=True)
+
+
+def write_json(path: Path, value) -> None:
+    """Replace a manifest atomically so a concurrent reader always sees complete JSON."""
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+    temporary.replace(path)
+
+
+def append(destination: Path, **record) -> None:
+    """Record one timestamped event or metrics row as a single JSON line."""
+    row = {"time": datetime.now(UTC).isoformat(), **record}
+    with destination.open("a") as stream:
+        print(json.dumps(row, allow_nan=False), file=stream)
 
 
 def main() -> None:
@@ -474,9 +509,17 @@ def main() -> None:
     parser.add_argument(
         "--job", type=Path, required=True, help="Training folder with saved samplers"
     )
-    parser.add_argument("--checkpoints", type=int, nargs="+", default=FULL_EVAL_UPDATES)
+    parser.add_argument(
+        "--checkpoints",
+        type=int,
+        nargs="+",
+        default=FULL_EVAL_UPDATES,
+        help="Saved update numbers (default: 0 100 225)",
+    )
     parser.add_argument("--output", type=Path, help="Fresh folder for evaluation artifacts")
-    parser.add_argument("--no-debugger", "--no-viewer", action="store_true")
+    parser.add_argument(
+        "--no-debugger", "--no-viewer", action="store_true", help="Skip the local trace viewer"
+    )
     args = parser.parse_args()
     output = args.output or args.job / "full-evaluation-3x"
     asyncio.run(

@@ -34,6 +34,18 @@ def read_rows(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def published_step(step, update, metrics, scores, puzzles):
+    """Include only the puzzles played in this batch or evaluation."""
+    return dict(
+        event="published_step",
+        step=step,
+        metrics=metrics,
+        policy_version=update,
+        scores=scores,
+        boards={name: puzzles[name] for name in scores},
+    )
+
+
 def published_events(root: Path):
     """Combine the saved scores and board manifests into events the debugger understands."""
     training = root / "training"
@@ -41,7 +53,8 @@ def published_events(root: Path):
     config = json.loads((evaluation / "config.json").read_text())
     config.update(evaluation_only=False, published=True)
     yield dict(event="run_started", config=config)
-    manifest = root.parent / "dataset/generator/boards"
+
+    manifest = root.parent / "dataset/boards"
     puzzles = {
         row["name"]: row["board"]
         for split in ("train", "test")
@@ -53,26 +66,15 @@ def published_events(root: Path):
         step = row.pop("step")
         row.pop("boards")
         update = row["train/optimizer_updates"]
-        yield dict(
-            event="published_step",
-            step=step,
-            metrics=row,
-            policy_version=update,
-            scores=scores[step],
-            boards={name: puzzles[name] for name in scores[step]},
-        )
+        yield published_step(step, update, row, scores[step], puzzles)
         if step == 1:
+            # Only this step has a public turn-by-turn replay.
             yield from example
+
     summary = {"updates": update, "batches": step}
     for row in read_rows(evaluation / "verified-evaluations.jsonl"):
-        yield dict(
-            event="published_step",
-            step=f"eval-{row['update']:03d}",
-            metrics=row["metrics"],
-            policy_version=row["update"],
-            scores=row["boards"],
-            boards={name: puzzles[name] for name in row["boards"]},
-        )
+        update = row["update"]
+        yield published_step(f"eval-{update:03d}", update, row["metrics"], row["boards"], puzzles)
     yield dict(event="run_finished", summary=summary)
 
 
@@ -176,18 +178,21 @@ def main():
         server.timeout = 2
         page = "/#metrics" if server.published else ""
         print(f"http://127.0.0.1:{server.server_port}{page}", flush=True)
-        # A trainer-launched debugger stays up while a tab is polling. Give a newly finished
-        # job a grace period even if no one has opened the URL yet.
-        parent_ended = None
-        while True:
-            server.handle_request()
-            if args.follow_parent and os.getppid() != parent:
-                parent_ended = parent_ended or time.monotonic()
-                if (
-                    time.monotonic() - max(parent_ended, server.last_request)
-                    > PARENT_EXIT_GRACE_SECONDS
-                ):
-                    break
+        serve(server, parent if args.follow_parent else None)
+
+
+def serve(server, parent):
+    """A trainer-launched viewer exits once the trainer is gone and no tab is polling."""
+    parent_ended = None
+    while True:
+        server.handle_request()
+        if parent is None or os.getppid() == parent:
+            continue
+        # Allow time to open the debugger even if the trainer just finished.
+        parent_ended = parent_ended or time.monotonic()
+        last_activity = max(parent_ended, server.last_request)
+        if time.monotonic() - last_activity > PARENT_EXIT_GRACE_SECONDS:
+            return
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ timeout_sec = 30.0
 [environment]
 build_timeout_sec = 600.0
 
+# Collect the game server’s PNG frames with the rest of the Harbor trial.
 [[artifacts]]
 service = "pips"
 source = "/board-trace"

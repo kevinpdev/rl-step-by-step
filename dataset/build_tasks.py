@@ -2,21 +2,40 @@
 # requires-python = ">=3.13"
 # dependencies = ["ortools==9.15.6755"]
 # ///
-"""Build self-contained Harbor tasks from the Pips template and board files."""
+"""Build one Harbor task per puzzle in boards/{train,test}.jsonl.
+
+First validate every puzzle and find a solution. Then copy task/ into each
+split and add the puzzle's board.json and reference solution/solve.sh.
+"""
 
 import json
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from shutil import copytree, ignore_patterns
 
-from template.environment.pips import cell_name
-from template.environment.puzzle import MAX_PIPS, CompletionUndecided, Puzzle, complete
+DATASET_DIR = Path(__file__).resolve().parent
+TASK_DIR = DATASET_DIR.parent / "task"
 
-GENERATOR_DIR = Path(__file__).resolve().parent
-DATASET_DIR = GENERATOR_DIR.parent
+# Use the same rules and cell labels as the two containers.
+sys.path.insert(0, str(TASK_DIR / "environment"))
+
+from pips import cell_name
+from puzzle import MAX_PIPS, CompletionUndecided, Puzzle, complete
+
 RULES = {"sum =", "all equal", "all different"}
+
+
+def main() -> None:
+    counts = Counter()
+    for relative_path, (board_data, script) in prepare_tasks().items():
+        write_task(DATASET_DIR / relative_path, board_data, script)
+        counts[relative_path.parent] += 1
+
+    for destination, count in counts.items():
+        print(f"Built {count} tasks in {DATASET_DIR.name}/{destination}/")
 
 
 def validate_puzzle(puzzle: Puzzle) -> None:
@@ -45,7 +64,7 @@ def validate_puzzle(puzzle: Puzzle) -> None:
 
 
 def solve_script(board_data: bytes) -> str:
-    """Use a solver witness to build Harbor's reference solution for this task."""
+    """Turn a complete solution into CLI commands Harbor can replay."""
     puzzle = Puzzle.from_dict(json.loads(board_data))
     validate_puzzle(puzzle)
     moves = complete(puzzle)
@@ -62,7 +81,7 @@ def solve_script(board_data: bytes) -> str:
 
 def task_boards() -> Iterator[tuple[Path, bytes]]:
     """Yield the split-relative task path and the JSON to copy into its game server."""
-    boards_dir = GENERATOR_DIR / "boards"
+    boards_dir = DATASET_DIR / "boards"
     for split in ("train", "test"):
         manifest = boards_dir / f"{split}.jsonl"
 
@@ -81,8 +100,8 @@ def task_boards() -> Iterator[tuple[Path, bytes]]:
             yield Path(split) / name, board_data.encode("utf-8")
 
 
-def main() -> None:
-    # Validate the entire dataset before touching any existing task directories.
+def prepare_tasks() -> dict[Path, tuple[bytes, str]]:
+    """Check both splits before writing anything, including duplicate IDs across splits."""
     tasks = {}
     seen_names = set()
     for relative_path, board_data in task_boards():
@@ -95,29 +114,23 @@ def main() -> None:
             raise SystemExit(f"{relative_path}: {error}") from error
 
     if not tasks:
-        raise SystemExit("No board files found in dataset/generator/boards/.")
+        raise SystemExit("No board files found in dataset/boards/.")
 
-    counts = Counter()
-    for relative_path, (board_data, script) in tasks.items():
-        task_dir = DATASET_DIR / relative_path
-        copytree(
-            GENERATOR_DIR / "template",
-            task_dir,
-            dirs_exist_ok=True,
-            ignore=ignore_patterns("__pycache__", ".DS_Store"),
-        )
-        (task_dir / "environment/board.json").write_bytes(board_data)
-        solve_path = task_dir / "solution/solve.sh"
-        solve_path.parent.mkdir(exist_ok=True)
-        solve_path.write_text(script, encoding="utf-8")
-        solve_path.chmod(0o755)
+    return tasks
 
-        parent = relative_path.parent
-        destination = DATASET_DIR / parent
-        counts[str(destination.relative_to(DATASET_DIR.parent))] += 1
 
-    for destination, count in counts.items():
-        print(f"Built {count} tasks in {destination}/")
+def write_task(task_dir: Path, board_data: bytes, script: str) -> None:
+    copytree(
+        TASK_DIR,
+        task_dir,
+        dirs_exist_ok=True,
+        ignore=ignore_patterns("__pycache__", ".DS_Store"),
+    )
+    (task_dir / "environment/board.json").write_bytes(board_data)
+    solve_path = task_dir / "solution/solve.sh"
+    solve_path.parent.mkdir(exist_ok=True)
+    solve_path.write_text(script, encoding="utf-8")
+    solve_path.chmod(0o755)
 
 
 if __name__ == "__main__":

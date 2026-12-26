@@ -1,4 +1,8 @@
-"""Train Inkling 2 Mini with binary Pips rewards and one on-policy update per mixed batch."""
+"""Train Inkling 2 Mini on binary Pips rewards.
+
+train() manages checkpoints and evaluation. 
+run_batch() compares rewards across six games per board, then takes at most one Adam step.
+"""
 
 import argparse
 import asyncio
@@ -47,70 +51,6 @@ CHECKPOINT_INTERVAL = 5
 EVAL_UPDATES = (0, 10, *range(25, UPDATES + 1, 25))
 
 
-def batches(training: dict[int, list[Path]]) -> Iterator[tuple[Path, ...]]:
-    """Shuffle each size independently. A skipped update still consumes four boards."""
-    # Use one deterministic stream so resume can recover the order without new rollouts.
-    rng = random.Random(SEED)
-    while True:
-        pools = [rng.sample(boards, len(boards)) for boards in training.values()]
-        yield from zip(*pools, strict=True)
-
-
-def pack(game: Game, advantage: float) -> tinker.Datum:
-    """Pack all sampled turns into one next-token training example.
-
-    The final prompt already includes earlier replies and tool results. Earlier
-    turns tell us which positions the model sampled and with what probability.
-    """
-    last_turn = game.turns[-1]
-    tokens = last_turn.prompt_token_ids + last_turn.completion_token_ids
-    # Input token i predicts target i + 1. Leave all instruction and tool targets at zero.
-    target_count = len(tokens) - 1
-    advantages = [0.0] * target_count
-    logprobs = [0.0] * target_count
-    previous_end = 0
-    sampled_tokens = 0
-
-    for turn in game.turns:
-        prompt = turn.prompt_token_ids
-        reply = turn.completion_token_ids
-        reply_end = len(prompt) + len(reply)
-        if len(prompt) < previous_end or tokens[:reply_end] != prompt + reply:
-            raise ValueError("Sampled turns must be exact, non-overlapping prefixes")
-        previous_end = reply_end
-
-        # The last prompt token predicts the first reply token.
-        start = len(prompt) - 1
-        reply_targets = slice(start, start + len(reply))
-        advantages[reply_targets] = [advantage] * len(reply)
-        logprobs[reply_targets] = turn.logprobs
-        sampled_tokens += len(reply)
-
-        # A forced tool header stays in context for the arguments that follow it.
-        # Only the arguments were chosen by the model, so mask the header's loss.
-        previous_stop = 0
-        for left, right in forced_spans(turn):
-            if not previous_stop <= left < right <= len(reply):
-                raise ValueError("Invalid forced token span")
-            if any(turn.logprobs[left:right]):
-                raise ValueError("Forced tokens must have placeholder log probabilities")
-            advantages[start + left : start + right] = [0.0] * (right - left)
-            sampled_tokens -= right - left
-            previous_stop = right
-
-    weighted_tokens = sampled_tokens if advantage else 0
-    if sampled_tokens != game.generated or np.count_nonzero(advantages) != weighted_tokens:
-        raise ValueError("Packed assistant tokens do not match the turn weights")
-    return tinker.Datum(
-        model_input=tinker.ModelInput.from_ints(tokens[:-1]),
-        loss_fn_inputs={
-            "target_tokens": tokens[1:],
-            "advantages": advantages,
-            "logprobs": logprobs,
-        },
-    )
-
-
 @dataclass
 class TrainingExample:
     """Pair the learner input with the trial identity used in the dashboard."""
@@ -119,6 +59,126 @@ class TrainingExample:
     board: str
     attempt: int
     solved: bool
+
+
+async def train(output, updates=UPDATES, resume=None, viewer=True):
+    """Count every batch of games, but advance the policy only when there is a gradient."""
+    training = load_split("train", TRAIN_SIZES, BOARDS_PER_SIZE)
+    test = load_split("test", TEST_SIZES, TEST_BOARDS_PER_SIZE)
+    milestones = sorted({step for step in EVAL_UPDATES if step < updates} | {updates})
+    config = training_config(updates, milestones)
+    stream = batches(training)
+    seen = set()
+    batch = 0
+    update = 0
+    checkpoints = Checkpoints(states={}, samplers={})
+    evaluations = []
+    if resume:
+        state, history, evaluations = resume_state(resume, config, stream, seen)
+        update, batch = state["update"], state["batch"]
+        checkpoints = Checkpoints(state["checkpoints"], state["samplers"])
+
+    emit = start_trace(output, config, viewer, resume=update if resume else None)
+    try:
+        client = tinker.ServiceClient(display_name=output.name)
+        if resume:
+            # Copy the history locally. Tinker restores both weights and Adam moments.
+            for name, rows in [("metrics", history), ("evaluations", evaluations)]:
+                with (output / f"{name}.jsonl").open("w") as file:
+                    for row in rows:
+                        print(json.dumps(row), file=file)
+            write_json(output / "samplers.json", checkpoints.samplers)
+            write_json(output / "checkpoints.json", checkpoints.states)
+            trainer = await client.create_training_client_from_state_with_optimizer(
+                checkpoints.states[str(update)]
+            )
+        else:
+            trainer = await client.create_lora_training_client(
+                base_model=INKLING, rank=RANK, seed=SEED
+            )
+
+        async def evaluate_checkpoint(update, sampler):
+            await checkpoints.save_sampler(trainer, output, update, emit)
+            await evaluate(
+                update, test, sampler, output, emit, evaluations, count=SMALL_EVAL_BOARDS_PER_SIZE
+            )
+
+        sampler = CappedSampler(await trainer.save_weights_and_get_sampling_client())
+        if not resume:
+            await evaluate_checkpoint(update, sampler)
+
+        # Skipped batches still advance the board stream, including on resume.
+        while update < updates:
+            batch += 1
+            boards = next(stream)
+            seen.update(boards)
+            metrics = await run_batch(boards, sampler, trainer, output, batch, update, seen, emit)
+            update = metrics["train/optimizer_updates"]
+            print(
+                f"Batch {batch} · update {update}/{updates} · "
+                f"{metrics['train/packed_games']} packed games · "
+                f"solved {metrics['rollout/solve_rate']:.1%}",
+                flush=True,
+            )
+            if not metrics["train/update_applied"]:
+                continue
+
+            # Refresh the policy after every update. Save named weights less often.
+            sampler = CappedSampler(await trainer.save_weights_and_get_sampling_client())
+            milestone = update in milestones
+            if milestone:
+                await evaluate_checkpoint(update, sampler)
+            if milestone or update % CHECKPOINT_INTERVAL == 0:
+                await checkpoints.save_state(
+                    trainer, output, update, batch, evaluations, emit, milestone=milestone
+                )
+
+        summary = dict(
+            status="completed",
+            updates=update,
+            batches=batch,
+            training_checkpoint=checkpoints.states[str(update)],
+            sampler_checkpoint=checkpoints.samplers[str(update)],
+        )
+        write_json(output / "summary.json", summary)
+        emit("run_finished", summary=summary)
+    except BaseException as error:
+        emit("run_failed", reason=str(error) or type(error).__name__)
+        raise
+
+
+async def run_batch(boards, sampler, trainer, output, batch, update, seen, emit):
+    """Collect games with frozen weights, then apply at most one optimizer step."""
+    start = time.monotonic()
+    event = partial(emit, step=batch)
+    groups = await collect(boards, ATTEMPTS, sampler, output, batch, update, emit, training=True)
+
+    # Measure reward before filtering so all-win and all-loss boards count equally.
+    metrics = rollout_metrics(groups)
+    examples, filtering = prepare_batch(groups, event)
+    metrics.update(filtering)
+    if examples:
+        metrics.update(await update_weights(trainer, examples, event))
+        update += 1
+    else:
+        event("update_skipped", reason="No complete group had both wins and losses.")
+
+    metrics.update(timing_metrics(groups, start))
+    metrics["sampling/unique_boards"] = len(seen)
+    metrics["train/optimizer_updates"] = update
+    metrics["train/update_applied"] = int(bool(examples))
+    append(output / "metrics.jsonl", step=batch, boards=[board.name for board in boards], **metrics)
+    event("step_finished", metrics=metrics, policy_version=update)
+    return metrics
+
+
+def batches(training: dict[int, list[Path]]) -> Iterator[tuple[Path, ...]]:
+    """Draw one board of each size without replacement until all four pools refill."""
+    # Replaying the seed restores board order without rerunning any games.
+    rng = random.Random(SEED)
+    while True:
+        pools = [rng.sample(boards, len(boards)) for boards in training.values()]
+        yield from zip(*pools, strict=True)
 
 
 def prepare_batch(groups: dict[Path, list[Game]], event) -> tuple[list[TrainingExample], dict]:
@@ -175,26 +235,94 @@ def prepare_batch(groups: dict[Path, list[Game]], event) -> tuple[list[TrainingE
     }
 
 
-def inkling_spans(token_ids):
-    """Yield reasoning text and tool name/JSON spans, excluding control tokens."""
-    markers = [MESSAGE, THINK, TOOL_JSON, END_MESSAGE]
-    start = 0
-    kind = None
-    for index in np.flatnonzero(np.isin(token_ids, markers)):
-        if kind and start < index:
-            yield kind, slice(start, index)
-        token = token_ids[index]
-        if token == TOOL_JSON:
-            # The tool name comes between the message header and the JSON marker.
-            if kind is None and start < index and start > 0 and token_ids[start - 1] == MESSAGE:
-                yield "tool", slice(start, index)
-            kind = "tool"
-        else:
-            kind = "reasoning" if token == THINK else None
-        start = index + 1
-    # A truncated reply may end without a closing marker.
-    if kind and start < len(token_ids):
-        yield kind, slice(start, len(token_ids))
+def pack(game: Game, advantage: float) -> tinker.Datum:
+    """Pack all sampled turns into one next-token training example.
+
+    The final prompt already includes earlier replies and tool results. Earlier
+    turns tell us which positions the model sampled and with what probability.
+    """
+    last_turn = game.turns[-1]
+    tokens = last_turn.prompt_token_ids + last_turn.completion_token_ids
+
+    # Target i is token i + 1. Only sampled replies get nonzero weights below.
+    target_count = len(tokens) - 1
+    advantages = [0.0] * target_count
+    logprobs = [0.0] * target_count
+    previous_end = 0
+    sampled_tokens = 0
+
+    for turn in game.turns:
+        prompt = turn.prompt_token_ids
+        reply = turn.completion_token_ids
+        reply_end = len(prompt) + len(reply)
+        if len(prompt) < previous_end or tokens[:reply_end] != prompt + reply:
+            raise ValueError("Sampled turns must be exact, non-overlapping prefixes")
+        previous_end = reply_end
+
+        # The last prompt token predicts the first reply token.
+        start = len(prompt) - 1
+        reply_targets = slice(start, start + len(reply))
+        advantages[reply_targets] = [advantage] * len(reply)
+        logprobs[reply_targets] = turn.logprobs
+        sampled_tokens += len(reply)
+
+        # Keep the inserted header in context, but train only on the sampled arguments.
+        previous_stop = 0
+        for left, right in forced_spans(turn):
+            if not previous_stop <= left < right <= len(reply):
+                raise ValueError("Invalid forced token span")
+            if any(turn.logprobs[left:right]):
+                raise ValueError("Forced tokens must have placeholder log probabilities")
+            advantages[start + left : start + right] = [0.0] * (right - left)
+            sampled_tokens -= right - left
+            previous_stop = right
+
+    weighted_tokens = sampled_tokens if advantage else 0
+    if sampled_tokens != game.generated or np.count_nonzero(advantages) != weighted_tokens:
+        raise ValueError("Packed assistant tokens do not match the turn weights")
+    return tinker.Datum(
+        model_input=tinker.ModelInput.from_ints(tokens[:-1]),
+        loss_fn_inputs={
+            "target_tokens": tokens[1:],
+            "advantages": advantages,
+            "logprobs": logprobs,
+        },
+    )
+
+
+async def update_weights(trainer, examples, event):
+    """One on-policy gradient step. The second forward pass is diagnostic only."""
+    loss = "importance_sampling"
+    data = [example.datum for example in examples]
+    adam = tinker.AdamParams(learning_rate=LEARNING_RATE)
+    event(
+        "update_started",
+        optimizer="Adam",
+        loss=loss,
+        learning_rate=adam.learning_rate,
+        inner_epochs=1,
+        examples=len(data),
+    )
+    # Accumulate gradients over the entire batch, then change the weights once.
+    before = await trainer.forward_backward(data, loss_fn=loss)
+    optimizer_result = await trainer.optim_step(adam)
+    event(
+        "optimizer_applied",
+        epoch=1,
+        learning_rate=adam.learning_rate,
+        metrics=optimizer_result.metrics or {},
+    )
+    # Re-score the same tokens without accumulating any more gradients.
+    after = await trainer.forward(data, loss_fn=loss)
+    return {
+        "train/learning_rate": adam.learning_rate,
+        **update_diagnostics(examples, before.loss_fn_outputs, after.loss_fn_outputs, event),
+        **{f"optimizer/{name}": value for name, value in (optimizer_result.metrics or {}).items()},
+        **{f"backward/{name}": value for name, value in (before.metrics or {}).items()},
+    }
+
+
+# Diagnostics on the same tokens before and after the update
 
 
 def update_diagnostics(examples, before, after, event):
@@ -209,8 +337,7 @@ def update_diagnostics(examples, before, after, event):
         trained_positions = weights != 0
         before_logprobs = before_step["logprobs"].to_numpy()[trained_positions].astype(float)
         logprob_change = after_step["logprobs"].to_numpy()[trained_positions] - before_logprobs
-        # Compare the learner before and after Adam separately from any difference
-        # between the sampling client and the learner before the update.
+        # The sampling gap measures drift that already existed before Adam ran.
         sampling_gap = before_logprobs - fields["logprobs"].to_numpy()[trained_positions]
         if not np.isfinite(logprob_change).all() or not np.isfinite(sampling_gap).all():
             raise ValueError("Nonfinite learner log probabilities after optimizer step")
@@ -223,16 +350,18 @@ def update_diagnostics(examples, before, after, event):
         absolute_weight = float(np.abs(weights).sum())
         board_weights[example.board] += absolute_weight
         weighted_delta += float(np.sum(weights * logprob_change))
-        # Measure the actual change in the sampled importance objective. Taking
-        # a mean log change first would lose the nonlinear probability ratios.
+
+        # Compute the change in probability ratio per token before averaging.
         gain = float(np.sum(weights * np.exp(sampling_gap) * np.expm1(logprob_change)))
         objective_gain += gain
+
         outcome = "win" if example.solved else "loss"
-        delta_sums[outcome] += float(logprob_change.sum())
+        total_change = float(logprob_change.sum())
+        delta_sums[outcome] += total_change
         token_counts[outcome] += len(logprob_change)
         if example.solved:
             wins += 1
-            improved_wins += int(logprob_change.sum() > 0)
+            improved_wins += int(total_change > 0)
 
         # Classify the intact stream before masking. The injected header
         # closes thinking and marks the start of sampled tool arguments.
@@ -242,6 +371,7 @@ def update_diagnostics(examples, before, after, event):
             left, right = np.searchsorted(positions, [span.start, span.stop])
             delta_sums[kind] += float(logprob_change[left:right].sum())
             token_counts[kind] += int(right - left)
+
         event(
             "attempt_update",
             board=example.board,
@@ -277,36 +407,29 @@ def update_diagnostics(examples, before, after, event):
     return metrics
 
 
-async def update_weights(trainer, examples, event):
-    """One on-policy gradient step. The second forward pass is diagnostic only."""
-    loss = "importance_sampling"
-    data = [example.datum for example in examples]
-    adam = tinker.AdamParams(learning_rate=LEARNING_RATE)
-    event(
-        "update_started",
-        optimizer="Adam",
-        loss=loss,
-        learning_rate=adam.learning_rate,
-        inner_epochs=1,
-        examples=len(data),
-    )
-    # Accumulate gradients over the entire batch, then change the weights once.
-    before = await trainer.forward_backward(data, loss_fn=loss)
-    optimizer_result = await trainer.optim_step(adam)
-    event(
-        "optimizer_applied",
-        epoch=1,
-        learning_rate=adam.learning_rate,
-        metrics=optimizer_result.metrics or {},
-    )
-    # Re-score the same tokens without accumulating any more gradients.
-    after = await trainer.forward(data, loss_fn=loss)
-    return {
-        "train/learning_rate": adam.learning_rate,
-        **update_diagnostics(examples, before.loss_fn_outputs, after.loss_fn_outputs, event),
-        **{f"optimizer/{name}": value for name, value in (optimizer_result.metrics or {}).items()},
-        **{f"backward/{name}": value for name, value in (before.metrics or {}).items()},
-    }
+def inkling_spans(token_ids):
+    """Yield reasoning text and tool name/JSON spans, excluding control tokens."""
+    markers = [MESSAGE, THINK, TOOL_JSON, END_MESSAGE]
+    start = 0
+    kind = None
+    for index in np.flatnonzero(np.isin(token_ids, markers)):
+        if kind and start < index:
+            yield kind, slice(start, index)
+        token = token_ids[index]
+        if token == TOOL_JSON:
+            # The tool name comes between the message header and the JSON marker.
+            if kind is None and start < index and start > 0 and token_ids[start - 1] == MESSAGE:
+                yield "tool", slice(start, index)
+            kind = "tool"
+        else:
+            kind = "reasoning" if token == THINK else None
+        start = index + 1
+    # A truncated reply may end without a closing marker.
+    if kind and start < len(token_ids):
+        yield kind, slice(start, len(token_ids))
+
+
+# Checkpoints and recovery
 
 
 @dataclass
@@ -396,126 +519,20 @@ def training_config(updates, milestones):
     )
 
 
-async def run_batch(boards, sampler, trainer, output, batch, update, seen, emit):
-    """Collect games with frozen weights, then apply at most one optimizer step."""
-    start = time.monotonic()
-    event = partial(emit, step=batch)
-    groups = await collect(boards, ATTEMPTS, sampler, output, batch, update, emit, training=True)
-
-    # Measure reward before filtering so all-win and all-loss boards count equally.
-    metrics = rollout_metrics(groups)
-    examples, filtering = prepare_batch(groups, event)
-    metrics.update(filtering)
-    if examples:
-        metrics.update(await update_weights(trainer, examples, event))
-        update += 1
-    else:
-        event("update_skipped", reason="No complete group had both wins and losses.")
-
-    metrics.update(timing_metrics(groups, start))
-    metrics["sampling/unique_boards"] = len(seen)
-    metrics["train/optimizer_updates"] = update
-    metrics["train/update_applied"] = int(bool(examples))
-    append(output / "metrics.jsonl", step=batch, boards=[board.name for board in boards], **metrics)
-    event("step_finished", metrics=metrics, policy_version=update)
-    return metrics
-
-
-async def train(output, updates=UPDATES, resume=None, viewer=True):
-    """Train until the requested number of optimizer updates have actually run."""
-    training = load_split("train", TRAIN_SIZES, BOARDS_PER_SIZE)
-    test = load_split("test", TEST_SIZES, TEST_BOARDS_PER_SIZE)
-    milestones = sorted({step for step in EVAL_UPDATES if step < updates} | {updates})
-    config = training_config(updates, milestones)
-    stream = batches(training)
-    seen = set()
-    update = batch = 0
-    checkpoints = Checkpoints(states={}, samplers={})
-    evaluations = []
-    if resume:
-        state, history, evaluations = resume_state(resume, config, stream, seen)
-        update, batch = state["update"], state["batch"]
-        checkpoints = Checkpoints(state["checkpoints"], state["samplers"])
-
-    emit = start_trace(output, config, viewer, resume=update if resume else None)
-    try:
-        client = tinker.ServiceClient(display_name=output.name)
-        if resume:
-            # Copy the history locally. Tinker restores both weights and Adam moments.
-            for name, rows in [("metrics", history), ("evaluations", evaluations)]:
-                with (output / f"{name}.jsonl").open("w") as file:
-                    for row in rows:
-                        print(json.dumps(row), file=file)
-            write_json(output / "samplers.json", checkpoints.samplers)
-            write_json(output / "checkpoints.json", checkpoints.states)
-            trainer = await client.create_training_client_from_state_with_optimizer(
-                checkpoints.states[str(update)]
-            )
-        else:
-            trainer = await client.create_lora_training_client(
-                base_model=INKLING, rank=RANK, seed=SEED
-            )
-
-        async def evaluate_checkpoint(update, sampler):
-            await checkpoints.save_sampler(trainer, output, update, emit)
-            await evaluate(
-                update, test, sampler, output, emit, evaluations, count=SMALL_EVAL_BOARDS_PER_SIZE
-            )
-
-        sampler = CappedSampler(await trainer.save_weights_and_get_sampling_client())
-        if not resume:
-            await evaluate_checkpoint(update, sampler)
-
-        # A batch counts games collected. An update counts a change to the policy.
-        while update < updates:
-            batch += 1
-            boards = next(stream)
-            seen.update(boards)
-            metrics = await run_batch(boards, sampler, trainer, output, batch, update, seen, emit)
-            update = metrics["train/optimizer_updates"]
-            print(
-                f"Batch {batch} · update {update}/{updates} · "
-                f"{metrics['train/packed_games']} packed games · "
-                f"solved {metrics['rollout/solve_rate']:.1%}",
-                flush=True,
-            )
-            if not metrics["train/update_applied"]:
-                continue
-
-            # Refresh the policy after every update. Save named weights less often.
-            sampler = CappedSampler(await trainer.save_weights_and_get_sampling_client())
-            milestone = update in milestones
-            if milestone:
-                await evaluate_checkpoint(update, sampler)
-            if milestone or update % CHECKPOINT_INTERVAL == 0:
-                await checkpoints.save_state(
-                    trainer, output, update, batch, evaluations, emit, milestone=milestone
-                )
-
-        summary = dict(
-            status="completed",
-            updates=update,
-            batches=batch,
-            training_checkpoint=checkpoints.states[str(update)],
-            sampler_checkpoint=checkpoints.samplers[str(update)],
-        )
-        write_json(output / "summary.json", summary)
-        emit("run_finished", summary=summary)
-    except BaseException as error:
-        emit("run_failed", reason=str(error) or type(error).__name__)
-        raise
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "jobs/inkling-pips")
+    parser.add_argument(
+        "--output", type=Path, default=ROOT / "jobs/inkling-pips", help="New directory for this run"
+    )
     parser.add_argument(
         "--resume", type=Path, help="Recover a previous job into a fresh output folder"
     )
     parser.add_argument(
         "--updates", type=int, default=UPDATES, help="Total number of optimizer updates"
     )
-    parser.add_argument("--no-debugger", "--no-viewer", action="store_true")
+    parser.add_argument(
+        "--no-debugger", "--no-viewer", action="store_true", help="Skip the local trace viewer"
+    )
     args = parser.parse_args()
     if args.updates < 1:
         parser.error("--updates must be positive")

@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 
+# Harbor reads this reward after the agent stops. Only the game server scores moves.
 python - <<'VERIFY'
 import json
 from pathlib import Path

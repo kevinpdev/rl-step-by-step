@@ -1,14 +1,12 @@
-"""Model a partial Pips board as a CP-SAT problem.
+"""Find a legal way to fill the rest of a Pips board.
 
-A Boolean decision chooses a tile and its two cells. These same decisions
-determine both which cells are covered and which pip values each region sees.
+complete() fixes the moves already played. CP-SAT chooses one placement per
+remaining tile, covers each empty cell once and enforces the region clues.
 """
 
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import cached_property
-
-from ortools.sat.python import cp_model
 
 GRID_SIZE = 8  # Default for board files that omit "size".
 MAX_PIPS = 6
@@ -49,7 +47,7 @@ class Placement:
 
 @dataclass(frozen=True)
 class Puzzle:
-    """Cells use row-major indices. Only cells listed in a region are playable."""
+    """Cell indices run row by row through a square. Only cells in regions are playable."""
 
     tiles: tuple[tuple[int, int], ...]
     regions: tuple[Region, ...]
@@ -89,7 +87,7 @@ class CompletionUndecided(Exception):
 
 
 def add_tile_choices(model, puzzle, board, remaining_tiles, empty_cells):
-    """Choose one placement per tile and index its two contributions by cell."""
+    """Index each possible placement by tile and by the two cells it would fill."""
     choices = {}
     choices_by_cell = defaultdict(list)
 
@@ -145,7 +143,10 @@ def complete(
     fixed: tuple[Placement, ...] = (),
     hint: tuple[Placement, ...] = (),
 ) -> tuple[Placement, ...] | None:
-    """Find moves for the remaining tiles, or return None if none can finish the board."""
+    """Return the remaining moves, () for a solved board, or None for a proven dead end.
+
+    A timeout raises CompletionUndecided so the server can leave the board unchanged.
+    """
     board: list[int | None] = [None] * (puzzle.size**2)
     remaining_tiles = set(range(len(puzzle.tiles)))
     for move in fixed:
@@ -158,13 +159,16 @@ def complete(
     if not remaining_tiles:
         return ()
 
+    # Checking completed boards and plotting results need only the puzzle rules.
+    from ortools.sat.python import cp_model
+
     empty_cells = [cell for cell in puzzle.neighbors if board[cell] is None]
     model = cp_model.CpModel()
     choices, choices_by_cell = add_tile_choices(model, puzzle, board, remaining_tiles, empty_cells)
     values = add_cell_values(model, board, empty_cells, choices_by_cell)
     add_region_clues(model, puzzle.regions, values)
 
-    # Hints guide the search. The solver may still choose a different solution.
+    # The server's previous solution is a hint. Only the played moves are binding.
     for move in hint:
         if move in choices:
             model.add_hint(choices[move], 1)
