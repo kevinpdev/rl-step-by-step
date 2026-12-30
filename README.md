@@ -2,7 +2,7 @@
 
 A step-by-step example of training a reasoning model to play Pips using Reinforcement Learning with Verifiable Rewards (RLVR) using [Harbor](https://www.harborframework.com/) and [Tinker](https://thinkingmachines.ai/tinker/).
 
-**[Read the illustrated walkthrough](blog.ipynb)**
+**[Read the illustrated walkthrough](blog.ipynb)** | **[Download the training logs](https://huggingface.co/buckets/kevinpdev/rl-step-by-step/tree/jobs)**
 
 ## Results
 
