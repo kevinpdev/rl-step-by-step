@@ -17,6 +17,8 @@ After 225 training updates, Inkling 2 Mini improved its solve rate from **44.0% 
 
 ![Solve rates by board size](assets/pips-comparison.png)
 
+![Mean training reward per batch and its 20-batch moving average](assets/pips-training-reward.png)
+
 ## Explore the experiment
 
 Launch the interactive debugger to explore training metrics, evaluation results and an example trajectory.
