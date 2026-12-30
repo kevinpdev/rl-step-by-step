@@ -29,19 +29,6 @@ python3 debugger/server.py results
 
 No API keys or Docker required.
 
-## Repository structure
-
-| File                           | Description                               |
-| ------------------------------ | ----------------------------------------- |
-| [train.py](train.py)           | RL training loop                          |
-| [evaluate.py](evaluate.py)     | Rollout collection and evaluation         |
-| [pips_agent.py](pips_agent.py) | Agent and tool-calling loop               |
-| [sampler.py](sampler.py)       | Reasoning token budget enforcement        |
-| [task/](task/)                 | Harbor environment and verifier           |
-| [dataset/](dataset/)           | Puzzle generation and datasets            |
-| [results/](results/)           | Experimental results, plots and LLM judge |
-| [debugger/](debugger/)         | Interactive training debugger             |
-
 ## Reproduce the experiment
 
 Requires Python 3.13, [uv](https://docs.astral.sh/uv/), Docker and a Tinker API key.
