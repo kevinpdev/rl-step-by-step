@@ -60,16 +60,12 @@ def published_events(root: Path):
         for split in ("train", "test")
         for row in read_rows(manifest / f"{split}.jsonl")
     }
-    example = read_rows(training / "example.jsonl")
     scores = {row["step"]: row["boards"] for row in read_rows(training / "scores.jsonl")}
     for row in read_rows(training / "metrics.jsonl"):
         step = row.pop("step")
         row.pop("boards")
         update = row["train/optimizer_updates"]
         yield published_step(step, update, row, scores[step], puzzles)
-        if step == 1:
-            # Only this step has a public turn-by-turn replay.
-            yield from example
 
     summary = {"updates": update, "batches": step}
     for row in read_rows(evaluation / "verified-evaluations.jsonl"):

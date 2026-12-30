@@ -21,7 +21,7 @@ After 225 training updates, Inkling 2 Mini improved its solve rate from **44.0% 
 
 ## Explore the experiment
 
-Launch the interactive debugger to explore training metrics, evaluation results and an example trajectory.
+Launch the interactive debugger to explore training metrics, evaluation results, and per-attempt scores.
 
 ```bash
 python3 debugger/server.py results

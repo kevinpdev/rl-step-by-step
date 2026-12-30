@@ -91,15 +91,17 @@ h3 {
   align-items: baseline;
   gap: 9px;
   padding: 7px 4px;
-  cursor: pointer;
   min-width: 0;
   font: 13px/1.4 var(--mono);
   list-style: none;
 }
+summary.tree-row {
+  cursor: pointer;
+}
 .tree-row::-webkit-details-marker {
   display: none;
 }
-.tree-row:before {
+summary.tree-row:before {
   content: "";
   display: inline-block;
   width: 5px;
@@ -112,7 +114,7 @@ h3 {
 .branch[open] > .tree-row:before {
   transform: translateY(-2px) rotate(45deg);
 }
-.tree-row:hover {
+summary.tree-row:hover {
   background: #f7f7f5;
 }
 .tree > .branch > .tree-row {

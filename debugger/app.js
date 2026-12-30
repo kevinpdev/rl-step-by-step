@@ -163,7 +163,7 @@ function ingestPublishedStep(entry) {
       else if (board.baseline === 0) board.decision = "all_failure";
       else board.decision = "retained";
     }
-    scores.forEach((reward, i) => board.attempts.set(i + 1, { reward, turns: [] }));
+    scores.forEach((reward, i) => board.attempts.set(i + 1, { reward }));
   }
   ingest({ ...entry, event: "step_finished" });
 }
@@ -390,16 +390,11 @@ function attemptBranch(board, attemptNumber, key) {
   ]
     .filter(Boolean)
     .join(" · ");
-  return branch(key, "Attempt " + attemptNumber, meta, () => {
+  const title = "Attempt " + attemptNumber;
+  if (state.config.published)
+    return el("div", "tree-row", title, el("span", "node-meta", meta));
+  return branch(key, title, meta, () => {
     const body = el("div");
-    if (state.config.published && !attempt.turns.length)
-      body.append(
-        el(
-          "p",
-          "subtle",
-          "Scores only. For a turn replay, open step 1, board pips-14-099, attempt 1.",
-        ),
-      );
     if (attempt.reason) body.append(el("p", "subtle", attempt.reason));
     if (attempt.update)
       body.append(
