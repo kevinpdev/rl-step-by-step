@@ -134,9 +134,10 @@ def check_solution(puzzle, moves):
 
 def replay_timeouts(puzzles):
     """All 14 timeouts were completed solutions. Check each one against its puzzle."""
-    moves = {r["trial"]: r["moves"] for r in read_rows(DATA / "moves.jsonl")}
+    recovery = DATA / "timeout-recovery"
+    moves = {r["trial"]: r["moves"] for r in read_rows(recovery / "moves.jsonl")}
     recovered = {}
-    for replay in json.loads((DATA / "replayed-verifiers.json").read_text()):
+    for replay in json.loads((recovery / "results.json").read_text()):
         trial = replay["trial"]
         board = trial.rsplit("-", 1)[0]
         if board != replay["board"] or replay["reward"] != 1:
@@ -145,7 +146,6 @@ def replay_timeouts(puzzles):
         recovered[replay["update"], trial] = 1
     if moves or len(recovered) != 14:
         raise ValueError("Expected exactly 14 verifier recoveries")
-
     return recovered
 
 
